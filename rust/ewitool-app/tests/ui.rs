@@ -689,3 +689,37 @@ fn about_box_shows_icon_and_coffee_link() {
         .query_by_label("Support this project: buy me a coffee")
         .is_none());
 }
+
+#[test]
+fn update_notice_opens_whats_new_and_can_be_skipped() {
+    let lib = sample_library();
+    let mut h = harness(lib.path());
+    h.run();
+    h.state_mut().offer_update(ewitool_app::update::Release {
+        version: "9.0.0".into(),
+        notes: "### Added\n\n- **Shiny:** a new thing.\n\n### Installing\n\n- Drag it.\n".into(),
+        page: "https://example.com".into(),
+        asset: None,
+        blocker: None,
+    });
+    h.run();
+    h.get_by_label("Update available: 9.0.0…").click();
+    h.run();
+    h.get_by_label("EWITool2 9.0.0 is available");
+    h.get_by_label("•  Shiny: a new thing.");
+    assert!(
+        h.query_by_label("•  Drag it.").is_none(),
+        "Installing section hidden"
+    );
+    h.get_by_label("Install and Relaunch");
+    shot(&mut h, "update");
+    h.get_by_label("Later").click();
+    h.run();
+    assert!(h.query_by_label("EWITool2 9.0.0 is available").is_none());
+    // Still offered until skipped.
+    h.get_by_label("Update available: 9.0.0…").click();
+    h.run();
+    h.get_by_label("Skip This Version").click();
+    h.run();
+    assert!(h.query_by_label("Update available: 9.0.0…").is_none());
+}

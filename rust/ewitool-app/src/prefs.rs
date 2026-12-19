@@ -21,6 +21,9 @@ pub struct Prefs {
     theme: ThemePreference,
     /// Patch Editor size in percent; `None` means the default.
     editor_size: Option<u32>,
+    /// Look for a new version once a day (on for the real app; off in
+    /// `in_memory` prefs, so tests never ask GitHub).
+    check_updates: bool,
     file: Option<PathBuf>,
 }
 
@@ -58,6 +61,7 @@ impl Prefs {
         }
         let mut prefs = Self {
             file,
+            check_updates: true,
             ..Self::default()
         };
         let text = prefs
@@ -93,6 +97,7 @@ impl Prefs {
                     }
                 }
                 Some(("slider_fill", v)) => prefs.look.slider_fill = v != "0",
+                Some(("check_updates", v)) => prefs.check_updates = v != "0",
                 _ => {}
             }
         }
@@ -132,6 +137,15 @@ impl Prefs {
     ) -> io::Result<()> {
         self.midi_in = midi_in;
         self.midi_out = midi_out;
+        self.save()
+    }
+
+    pub fn check_updates(&self) -> bool {
+        self.check_updates
+    }
+
+    pub fn set_check_updates(&mut self, on: bool) -> io::Result<()> {
+        self.check_updates = on;
         self.save()
     }
 
@@ -189,6 +203,9 @@ impl Prefs {
         }
         if let Some(n) = self.editor_size {
             text.push_str(&format!("editor_size={n}\n"));
+        }
+        if !self.check_updates {
+            text.push_str("check_updates=0\n");
         }
         // Only settings changed from the defaults are written.
         let (look, default) = (self.look, Look::default());

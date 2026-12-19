@@ -8,8 +8,10 @@
 # - Signed with a "Developer ID Application" certificate from the keychain
 #   if there is one, otherwise ad-hoc (fine for your own Mac; other people
 #   will see a security warning).
-# - Notarized if NOTARY_PROFILE names a profile saved with
-#   `xcrun notarytool store-credentials` (requires a Developer ID).
+# - Notarized and stapled when signed with a Developer ID, using the
+#   `xcrun notarytool store-credentials` profile in NOTARY_PROFILE (default
+#   "theatertalk", the App Store Connect API key profile shared with the
+#   other apps). SKIP_NOTARIZE=1 stops after signing.
 #
 # Output: rust/target/macos/EWITool2.app and EWITool2-<version>.dmg
 set -euo pipefail
@@ -99,7 +101,8 @@ if [ -n "$IDENTITY" ]; then
 fi
 
 # --- notarize (optional) ---
-if [ -n "${NOTARY_PROFILE:-}" ] && [ -n "$IDENTITY" ]; then
+NOTARY_PROFILE="${NOTARY_PROFILE:-theatertalk}"
+if [ "${SKIP_NOTARIZE:-0}" != 1 ] && [ -n "$IDENTITY" ]; then
   echo "Notarizing (profile $NOTARY_PROFILE)..."
   xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$DMG"

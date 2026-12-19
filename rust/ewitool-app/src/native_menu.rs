@@ -52,6 +52,7 @@ impl NativeMenu {
 
         // App menu (titled with the app's name by macOS).
         let about = item(&format!("About {APP_NAME}"), Command::About, None);
+        let updates = item("Check for Updates…", Command::CheckUpdates, None);
         let prefs = item("Preferences…", Command::Preferences, cmd_key(Code::Comma));
         let app_menu = Submenu::new(APP_NAME, true);
 
@@ -103,6 +104,7 @@ impl NativeMenu {
         let sep = PredefinedMenuItem::separator;
         let _ = app_menu.append_items(&[
             &about,
+            &updates,
             &sep(),
             &prefs,
             &sep(),

@@ -25,6 +25,8 @@ use crate::midi::{self, Midi};
 use crate::prefs::Prefs;
 use crate::theme;
 
+mod updates;
+
 pub const APP_NAME: &str = "EWITool2";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const COPYRIGHT: &str = "Copyright 2026 S.Merrony,ledhed2222,ericdano";
@@ -162,6 +164,7 @@ pub enum Command {
     EditorSize(u32),
     OnlineHelp,
     About,
+    CheckUpdates,
 }
 
 /// What the menus should show as enabled, checked or labelled right now.
@@ -320,6 +323,12 @@ pub struct App {
     audio: Audition,
     /// The app icon for the About box, loaded the first time it opens.
     about_icon: Option<egui::TextureHandle>,
+    /// New versions from GitHub (`crate::update`; UI in `updates.rs`).
+    updater: crate::update::Updater,
+    /// The update dialog is showing.
+    update_open: bool,
+    /// An update is installed and the window has been asked to close.
+    quitting: bool,
 }
 
 impl Default for App {
@@ -353,6 +362,7 @@ impl App {
     pub fn with_library(library: Option<PathBuf>) -> Self {
         let mut app = Self::with_prefs(Prefs::in_memory(library));
         app.audio = Audition::silent();
+        app.updater = crate::update::Updater::in_memory();
         app
     }
 
@@ -390,6 +400,9 @@ impl App {
             last_slot_click: None,
             audio: Audition::new(),
             about_icon: None,
+            updater: crate::update::Updater::new(),
+            update_open: false,
+            quitting: false,
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -1007,6 +1020,7 @@ impl App {
             }
             Command::OnlineHelp => ctx.open_url(egui::OpenUrl::new_tab(ONLINE_HELP)),
             Command::About => self.dialog = Some(Dialog::About),
+            Command::CheckUpdates => self.check_updates(ctx, true),
         }
     }
 
@@ -1101,6 +1115,9 @@ impl App {
                 if ui.button("Online Help").clicked() {
                     cmd = Some(Command::OnlineHelp);
                 }
+                if crate::update::SUPPORTED && ui.button("Check for Updates…").clicked() {
+                    cmd = Some(Command::CheckUpdates);
+                }
                 if ui.button(format!("About {APP_NAME}")).clicked() {
                     cmd = Some(Command::About);
                 }
@@ -1128,7 +1145,8 @@ impl App {
         let mut look = self.prefs.look();
         let mut theme_pref = self.prefs.theme();
         let mut size = self.prefs.editor_size();
-        let (mut open, mut done, mut reset) = (true, false, false);
+        let mut check_updates = self.prefs.check_updates();
+        let (mut open, mut done, mut reset, mut check_now) = (true, false, false, false);
 
         egui::Window::new("Preferences")
             .pivot(egui::Align2::CENTER_CENTER)
@@ -1222,6 +1240,11 @@ impl App {
                         ui.end_row();
                     });
 
+                if crate::update::SUPPORTED {
+                    ui.add_space(10.0);
+                    check_now = Self::update_settings(ui, &mut check_updates);
+                }
+
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     reset = ui.button("Reset to Defaults").clicked();
@@ -1247,6 +1270,12 @@ impl App {
         }
         if size != self.prefs.editor_size() {
             result = result.and(self.prefs.set_editor_size(size));
+        }
+        if check_updates != self.prefs.check_updates() {
+            result = result.and(self.prefs.set_check_updates(check_updates));
+        }
+        if check_now {
+            self.check_updates(ctx, true);
         }
         if let Err(e) = result {
             self.message("Preferences", format!("Could not save preferences: {e}"));
@@ -1326,6 +1355,7 @@ impl App {
                 ui.label(value);
                 ui.add_space(14.0);
             }
+            self.update_button(ui);
             if let Some((msg, at)) = &self.status {
                 let elapsed = at.elapsed();
                 if elapsed < STATUS_TIMEOUT {
@@ -2589,6 +2619,8 @@ impl eframe::App for App {
         if self.prefs_open {
             self.preferences_window(&ctx);
         }
+        self.updates_tick(&ctx);
+        self.update_dialog(&ctx);
 
         self.flush_to_ewi(&ctx);
         #[cfg(target_os = "macos")]

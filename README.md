@@ -7,7 +7,7 @@ EWITool2 is the successor to EWItool, which was originally developed by [Steve M
 
 EWITool2 is written in Rust (EWItool was a Java/JavaFX application). It runs on macOS and Windows as a single small native app, with no Java runtime needed.
 
-The latest version may always be downloaded [here](https://github.com/ericdano/EWITool2/releases).
+The latest version may always be downloaded [here](https://github.com/ericdano/EWITool2/releases). From 1.0.0 on, the macOS and Windows versions check for new releases once a day and can install them for you (Preferences ▸ Updates).
 
 ## Development
 
@@ -25,7 +25,7 @@ cargo test                # all tests (UI tests run headless)
 rust/scripts/build-macos.sh
 ```
 
-This builds `rust/target/macos/EWITool2.app` and `EWITool2-<version>.dmg`. The app is universal (Apple Silicon and Intel) if the Intel target is installed (`rustup target add x86_64-apple-darwin`). It is signed with a Developer ID certificate if one is in the keychain (otherwise ad-hoc, which is fine on your own Mac), and notarized if `NOTARY_PROFILE` names a profile saved with `xcrun notarytool store-credentials`.
+This builds `rust/target/macos/EWITool2.app` and `EWITool2-<version>.dmg`. The app is universal (Apple Silicon and Intel) if the Intel target is installed (`rustup target add x86_64-apple-darwin`). It is signed with a Developer ID certificate if one is in the keychain (otherwise ad-hoc, which is fine on your own Mac), and then notarized and stapled using the `xcrun notarytool store-credentials` profile named by `NOTARY_PROFILE` (default `theatertalk`; `SKIP_NOTARIZE=1` to skip).
 
 ## Building the Windows app (on a Mac)
 

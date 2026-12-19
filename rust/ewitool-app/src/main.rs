@@ -20,8 +20,19 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    // Troubleshooting: list MIDI ports and look for the EWI without the GUI.
     let args: Vec<String> = std::env::args().collect();
+
+    // Look for a newer release; `--update --install` installs it over this
+    // copy without relaunching (for testing updates).
+    if args.iter().any(|a| a == "--update") {
+        if let Err(e) = ewitool_app::update::cli(&args) {
+            eprintln!("Update: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // Troubleshooting: list MIDI ports and look for the EWI without the GUI.
     if let Some(i) = args.iter().position(|a| a == "--midi-check") {
         if let Err(e) = ewitool_app::midi::diagnose(args.get(i + 1).map(String::as_str)) {
             eprintln!("MIDI error: {e}");
@@ -41,6 +52,9 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+
+    // Started by an update: let the old version quit first.
+    ewitool_app::update::after_launch();
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(app::APP_NAME)

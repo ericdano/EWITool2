@@ -9,5 +9,6 @@ pub mod midi;
 mod native_menu;
 mod prefs;
 pub mod theme;
+pub mod update;
 
 pub use app::App;
