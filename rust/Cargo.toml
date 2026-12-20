@@ -3,7 +3,7 @@ resolver = "2"
 members = ["ewitool-app","ewitool-core","ewitool-synth"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -12,3 +12,10 @@ license = "GPL-3.0-or-later"
 lto = true
 codegen-units = 1
 strip = true
+
+# winit 0.30.13 plus an iOS fix (UIScene life cycle, required by the iOS 27
+# SDK; backport of rust-windowing/winit#4723), copied from Aerophone Editor.
+# Only iOS code is changed. Drop this once eframe uses a winit release that
+# has it.
+[patch.crates-io]
+winit = { path = "vendor/winit" }

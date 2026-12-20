@@ -81,6 +81,15 @@ impl Prefs {
             .as_ref()
             .and_then(|f| std::fs::read_to_string(f).ok());
         prefs.read(text.as_deref().unwrap_or(""));
+        // iOS: always the app's own Documents folder (shown in the Files
+        // app). Its path changes when the app is reinstalled, so a saved one
+        // would go stale.
+        #[cfg(target_os = "ios")]
+        if let Some(home) = std::env::var_os("HOME") {
+            let docs = PathBuf::from(home).join("Documents");
+            let _ = std::fs::create_dir_all(&docs);
+            prefs.library = Some(docs);
+        }
         prefs
     }
 

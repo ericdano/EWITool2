@@ -5,6 +5,7 @@ pub mod app;
 mod audio;
 mod bluetooth;
 pub mod editor;
+mod files;
 pub mod midi;
 #[cfg(target_os = "macos")]
 mod native_menu;

@@ -356,6 +356,15 @@ pub struct App {
     update_open: bool,
     /// An update is installed and the window has been asked to close.
     quitting: bool,
+    /// The EWI slots the setlist stored edited patches in.
+    slot_ledger: ewitool_core::setlist::SlotLedger,
+    /// `bank` is known to match what's in the EWI (fetched, or sent to it
+    /// and not changed offline since), so its slots can be selected.
+    bank_on_ewi: bool,
+    /// A setlist entry to play once the EWI's patches have been fetched.
+    setlist_pending: Option<usize>,
+    /// A Program Change (slot) to send after this frame's patches.
+    program_out: Option<u8>,
     /// Setlists from the library folder (`setlist.rs`).
     setlists: Setlists,
     /// The setlist entry played last.
@@ -441,6 +450,10 @@ impl App {
             quitting: false,
             setlists: Setlists::in_memory(),
             setlist_active: None,
+            slot_ledger: Default::default(),
+            bank_on_ewi: false,
+            setlist_pending: None,
+            program_out: None,
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -588,11 +601,8 @@ impl App {
     }
 
     fn choose_library(&mut self) {
-        let mut dialog = rfd::FileDialog::new().set_title("Choose the EWITool2 library folder…");
-        if let Some(dir) = self.prefs.library() {
-            dialog = dialog.set_directory(dir);
-        }
-        let Some(dir) = dialog.pick_folder() else {
+        let title = "Choose the EWITool2 library folder…";
+        let Some(dir) = crate::files::pick_folder(title, self.prefs.library()) else {
             return;
         };
         if let Err(e) = self.prefs.set_library(dir) {
@@ -604,16 +614,12 @@ impl App {
     }
 
     fn import_legacy(&mut self) {
-        let mut dialog = rfd::FileDialog::new()
-            .set_title("Choose Soundbank to Import…")
-            .add_filter(
-                "Legacy Soundbanks (.bnk, .sqs)",
-                &["bnk", "sqs", "BNK", "SQS"],
-            );
-        if let Some(dir) = self.prefs.library() {
-            dialog = dialog.set_directory(dir);
-        }
-        let Some(file) = dialog.pick_file() else {
+        let Some(file) = crate::files::pick_file(
+            "Choose Soundbank to Import…",
+            "Legacy Soundbanks (.bnk, .sqs)",
+            &["bnk", "sqs", "BNK", "SQS"],
+            self.prefs.library(),
+        ) else {
             return;
         };
         // Import into the library when there is one, else next to the file.
@@ -1018,12 +1024,18 @@ impl App {
             fetch::Step::Done => {
                 let bank = self.fetch.take().unwrap().into_bank();
                 self.bank = Some(bank);
+                self.bank_on_ewi = true;
                 self.bank_replaced();
-                self.tab = Tab::CurrentSet;
                 self.set_status("Fetched 100 patches from the EWI");
+                // Fetched to play a setlist entry: stay where the player is.
+                match self.setlist_pending.take() {
+                    Some(entry) => self.play_setlist_entry(entry),
+                    None => self.tab = Tab::CurrentSet,
+                }
             }
             fetch::Step::Failed(why) => {
                 self.fetch = None;
+                self.setlist_pending = None;
                 self.message(
                     "Fetch All Patches",
                     format!("{why}\n\nCheck the EWI is switched on and connected, then try again."),
@@ -1061,14 +1073,23 @@ impl App {
     fn flush_to_ewi(&mut self, ctx: &egui::Context) {
         let live = std::mem::take(&mut self.live_out);
         let patches = std::mem::take(&mut self.patch_out);
+        let program = self.program_out.take();
         if !self.ewi_ready() {
-            return; // offline: the app's own copy is already updated
+            // Offline: the app's own copy is already updated, but no longer
+            // matches the EWI if a patch wasn't stored.
+            if patches.iter().any(|(_, mode)| *mode == Mode::Save) {
+                self.bank_on_ewi = false;
+            }
+            return;
         }
         for c in live {
             self.send.push_live(c.nrpn, c.index, c.value);
         }
         for (patch, mode) in &patches {
             self.send.push_patch(patch, *mode);
+        }
+        if let Some(slot) = program {
+            self.send.push_program(midi::ewi_channel(), slot);
         }
 
         let now = Instant::now();
@@ -1198,9 +1219,12 @@ impl App {
                 {
                     cmd = Some(Command::Preferences);
                 }
-                ui.separator();
-                if ui.button("Exit").clicked() {
-                    cmd = Some(Command::Quit);
+                // iOS apps don't quit themselves.
+                if !cfg!(target_os = "ios") {
+                    ui.separator();
+                    if ui.button("Exit").clicked() {
+                        cmd = Some(Command::Quit);
+                    }
                 }
             });
             ui.menu_button("MIDI", |ui| {
@@ -1634,11 +1658,16 @@ impl App {
         let (mut change, mut rescan) = (false, false);
         ui.horizontal(|ui| {
             ui.label("Library folder:");
-            match self.prefs.library() {
-                Some(dir) => ui.strong(dir.display().to_string()),
-                None => ui.strong("<Not Chosen>"),
-            };
-            change = ui.button("Change…").clicked();
+            if cfg!(target_os = "ios") {
+                // The app's Documents folder, as the Files app names it.
+                ui.strong(format!("Files > On My iPad/iPhone > {APP_NAME}"));
+            } else {
+                match self.prefs.library() {
+                    Some(dir) => ui.strong(dir.display().to_string()),
+                    None => ui.strong("<Not Chosen>"),
+                };
+                change = ui.button("Change…").clicked();
+            }
             rescan = ui
                 .add_enabled(self.prefs.library().is_some(), Button::new("Rescan"))
                 .on_hover_text("Look in the folder again for new or removed patch sets")
@@ -1785,10 +1814,14 @@ impl App {
             self.current_set_empty(ui);
             return;
         };
-        let note = if self.ewi_ready() {
-            "Click a patch to select it, double-click for actions. Drag a patch onto \
-             another to swap them, or hold it there to copy it instead. Changes are \
-             sent to the EWI straight away."
+        let note = if self.ewi_ready() && self.bank_on_ewi {
+            "Click a patch to switch the EWI to it, double-click for actions. Drag a \
+             patch onto another to swap them, or hold it there to copy it instead. \
+             Changes are sent to the EWI straight away."
+        } else if self.ewi_ready() {
+            "These patches may not be what's on the EWI (they were changed while it \
+             wasn't connected): use EWI > Fetch All Patches to see what it holds, or \
+             load a patch set into it. Double-click a patch for actions."
         } else {
             "Click a patch to select it, double-click for actions. Drag a patch onto \
              another to swap them, or hold it there to copy it instead. Not connected \
@@ -1935,6 +1968,11 @@ impl App {
                 self.last_slot_click = None;
             } else {
                 self.last_slot_click = Some((slot, now));
+                // Picking a patch here switches the EWI to it, so you can
+                // play it straight away.
+                if self.ewi_ready() && self.bank_on_ewi {
+                    self.program_out = Some(slot as u8);
+                }
             }
             self.bank_sel = Some(slot);
         }
@@ -2541,6 +2579,7 @@ impl App {
                     ));
                 }
                 self.bank = Some(bank);
+                self.bank_on_ewi = self.ewi_ready();
                 self.bank_replaced();
                 self.tab = Tab::CurrentSet;
             }
@@ -2824,6 +2863,27 @@ impl eframe::App for App {
             .fill(p.surface)
             .stroke(egui::Stroke::new(1.0, p.border))
             .inner_margin(egui::Margin::symmetric(12, 6));
+        // iOS: keep everything clear of the home indicator, camera housing
+        // and rounded corners (egui's root covers the whole screen).
+        if let Some([top, left, bottom, right]) = crate::bluetooth::safe_insets() {
+            let edge = egui::Frame::new().fill(p.surface);
+            let sides = [
+                (top, egui::Panel::top("safe_top")),
+                (bottom, egui::Panel::bottom("safe_bottom")),
+                (left, egui::Panel::left("safe_left")),
+                (right, egui::Panel::right("safe_right")),
+            ];
+            for (size, panel) in sides {
+                if size > 0.0 {
+                    panel
+                        .frame(edge)
+                        .resizable(false)
+                        .exact_size(size)
+                        .show_separator_line(false)
+                        .show(ui, |_| {});
+                }
+            }
+        }
         if !self.has_native_menu() {
             egui::Panel::top("menu")
                 .frame(bar)

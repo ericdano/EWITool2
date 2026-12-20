@@ -10,6 +10,7 @@
 //! device in Audio MIDI Setup "New external device").
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,15 @@ pub fn list_ports() -> Result<(Vec<String>, Vec<String>), String> {
     Ok((ins, outs))
 }
 
+/// The MIDI channel (0-15) the EWI was last heard playing on; channel 1
+/// (0) until then, the EWI4000s's default.
+static EWI_CHANNEL: AtomicU8 = AtomicU8::new(0);
+
+/// The channel to send the EWI Program Changes on (see [`EWI_CHANNEL`]).
+pub fn ewi_channel() -> u8 {
+    EWI_CHANNEL.load(Ordering::Relaxed)
+}
+
 /// How often [`PortWatch`] looks at the port list.
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -170,7 +180,13 @@ impl Midi {
             let (tx, rx) = mpsc::channel();
             let on_message = move |msg: &[u8]| {
                 // Only SysEx matters to this app; skip note/controller traffic.
+                // Notes and controllers only show which channel the EWI
+                // plays on (for Program Changes).
+                if let Some(&status @ 0x80..=0xEF) = msg.first() {
+                    EWI_CHANNEL.store(status & 0x0F, Ordering::Relaxed);
+                }
                 if msg.first() == Some(&0xF0) {
+                    log_msg("in", msg, None);
                     let _ = tx.send(msg.to_vec());
                     ctx.request_repaint();
                 }
@@ -206,7 +222,9 @@ impl Midi {
 
     pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
         let (_, conn) = self.output.as_mut().ok_or("no MIDI Out port is open")?;
-        conn.send(bytes).map_err(|e| e.to_string())
+        let result = conn.send(bytes).map_err(|e| e.to_string());
+        log_msg("out", bytes, result.as_ref().err());
+        result
     }
 
     /// Messages received since the last call.
@@ -216,6 +234,29 @@ impl Midi {
             .map(|rx| rx.try_iter().collect())
             .unwrap_or_default()
     }
+}
+
+/// Dev aid: `EWITOOL_LOG=midi` prints every SysEx message sent and
+/// received to stderr, with the time since start (on iOS: launch with
+/// `xcrun devicectl device process launch --console --environment-variables
+/// '{"EWITOOL_LOG":"midi"}' …`).
+fn log_msg(dir: &str, bytes: &[u8], err: Option<&String>) {
+    use std::sync::OnceLock;
+    static ON: OnceLock<Option<Instant>> = OnceLock::new();
+    let Some(start) = ON
+        .get_or_init(|| (std::env::var("EWITOOL_LOG").as_deref() == Ok("midi")).then(Instant::now))
+    else {
+        return;
+    };
+    let head: Vec<String> = bytes.iter().take(12).map(|b| format!("{b:02x}")).collect();
+    let err = err.map(|e| format!("  ERROR {e}")).unwrap_or_default();
+    eprintln!(
+        "[{:8.3}] {dir:3} {:4} bytes: {}{}{err}",
+        start.elapsed().as_secs_f64(),
+        bytes.len(),
+        head.join(" "),
+        if bytes.len() > 12 { " …" } else { "" },
+    );
 }
 
 const NOT_FOUND: &str = "port not found (is the device plugged in?)";

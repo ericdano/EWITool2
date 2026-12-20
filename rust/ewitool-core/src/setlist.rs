@@ -271,6 +271,85 @@ impl Setlists {
     }
 }
 
+/// The EWI slots the setlist has stored patches in, so it can reuse them
+/// for other edited entries. A slot counts as the setlist's only while it
+/// still holds the patch name stored there; once the player puts something
+/// else in it, it is theirs again. Saved as `Setlists/ewi-slots.txt`, one
+/// `slot<TAB>name` line each.
+#[derive(Debug, Default)]
+pub struct SlotLedger {
+    file: Option<PathBuf>,
+    slots: Vec<(usize, String)>,
+}
+
+pub const SLOTS_FILE: &str = "ewi-slots.txt";
+
+impl SlotLedger {
+    pub fn load(library: Option<&Path>) -> Self {
+        let file = library.map(|l| l.join(SETLISTS_DIR).join(SLOTS_FILE));
+        let text = file
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .unwrap_or_default();
+        let slots = text
+            .lines()
+            .filter_map(|l| {
+                let (slot, name) = l.split_once('\t')?;
+                Some((
+                    slot.parse().ok().filter(|&n| n < crate::NUM_PATCHES)?,
+                    name.to_string(),
+                ))
+            })
+            .collect();
+        Self { file, slots }
+    }
+
+    /// Where to store a patch that isn't on the EWI: the highest free slot
+    /// (see [`crate::Bank::is_free`]), else the highest slot the setlist
+    /// stored in that still holds what it stored, preferring one whose patch
+    /// isn't in `keep` (the setlist being played). None when there's
+    /// neither: the player's own patches are never overwritten.
+    pub fn pick(&self, bank: &crate::Bank, keep: &[Patch]) -> Option<usize> {
+        if let Some(slot) = (0..crate::NUM_PATCHES).rev().find(|&s| bank.is_free(s)) {
+            return Some(slot);
+        }
+        let mut ours: Vec<usize> = self
+            .slots
+            .iter()
+            .filter(|(slot, name)| bank.get(*slot).is_some_and(|p| p.name() == *name))
+            .map(|(slot, _)| *slot)
+            .collect();
+        ours.sort_unstable_by(|a, b| b.cmp(a));
+        let needed = |slot: &usize| {
+            bank.get(*slot)
+                .is_some_and(|p| keep.iter().any(|k| k.same_sound(p)))
+        };
+        ours.iter()
+            .find(|s| !needed(s))
+            .or_else(|| ours.first())
+            .copied()
+    }
+
+    /// Note that the setlist stored `name` in `slot`.
+    pub fn record(&mut self, slot: usize, name: &str) -> Result<(), Error> {
+        self.slots.retain(|(s, _)| *s != slot);
+        self.slots.push((slot, name.to_string()));
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text: String = self
+            .slots
+            .iter()
+            .map(|(s, n)| format!("{s}\t{n}\n"))
+            .collect();
+        std::fs::write(file, text)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +409,34 @@ mod tests {
         s.delete(i).unwrap();
         assert!(!dir.join("New.syx").exists());
         assert!(Setlists::load(Some(lib.path())).unwrap().lists().is_empty());
+    }
+
+    #[test]
+    fn edited_patches_go_in_free_slots_from_the_top() {
+        let mut bank = crate::Bank::from_patches((0..100u8).map(|n| {
+            let mut p = patch(&format!("Mine {n}"));
+            p.internal_num = crate::patch::user_to_internal(n).unwrap();
+            p
+        }));
+        let mut ledger = SlotLedger::default();
+        assert_eq!(ledger.pick(&bank, &[]), None, "never the player's patches");
+
+        bank.set(40, patch(crate::bank::EMPTY_NAME));
+        bank.set(70, patch(crate::bank::EMPTY_NAME));
+        assert_eq!(ledger.pick(&bank, &[]), Some(70));
+
+        // Both free slots used by the setlist: reuse one it stored, the one
+        // the setlist being played doesn't need.
+        bank.set(70, patch("Edited A"));
+        bank.set(40, patch("Edited B"));
+        ledger.record(70, "Edited A").unwrap();
+        ledger.record(40, "Edited B").unwrap();
+        assert_eq!(ledger.pick(&bank, &[patch("Edited A")]), Some(40));
+        assert_eq!(ledger.pick(&bank, &[]), Some(70));
+
+        // The player stored their own patch over 70: it's theirs now.
+        bank.set(70, patch("Mine again"));
+        assert_eq!(ledger.pick(&bank, &[]), Some(40));
+        assert_eq!(bank.find(&patch("Edited B")), Some(40));
     }
 }

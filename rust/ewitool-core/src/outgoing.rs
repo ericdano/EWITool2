@@ -33,6 +33,15 @@ pub fn live_control(nrpn: u8, index: u8, value: u8) -> Vec<Vec<u8>> {
     .collect()
 }
 
+/// A Program Change selecting the patch the player sees as `slot` (0-99)
+/// on MIDI channel `channel` (0-15). The EWI numbers programs like its
+/// internal patch numbers (see [`crate::patch::user_to_internal`]): Program
+/// Change 67 selects the patch shown as 68 (checked on an EWI4000s).
+pub fn program_change(channel: u8, slot: u8) -> Vec<u8> {
+    let program = crate::patch::user_to_internal(slot).unwrap_or(slot);
+    vec![0xC0 | (channel & 0x0F), program & 0x7F]
+}
+
 /// The SysEx messages that send a patch. In `Save` mode the EWI stores it
 /// in its slot. In `Edit` mode it is sent a second time numbered as patch 0,
 /// which is what loads it into the EWI's edit buffer (as the Java version
@@ -94,6 +103,16 @@ impl SendQueue {
         }
     }
 
+    /// Queue a Program Change (see [`program_change`]), after anything
+    /// already queued, so a patch stored just before it is there first.
+    pub fn push_program(&mut self, channel: u8, slot: u8) {
+        self.items.push_back(Item {
+            msgs: vec![program_change(channel, slot)],
+            pause: Duration::ZERO,
+            live: None,
+        });
+    }
+
     /// The next messages to send, if their turn has come at `now`.
     pub fn next(&mut self, now: Instant) -> Option<Vec<Vec<u8>>> {
         if self.ready_at.is_some_and(|t| now < t) {
@@ -115,7 +134,8 @@ impl SendQueue {
 
     /// Patch messages still waiting.
     pub fn pending_patches(&self) -> usize {
-        self.items.iter().filter(|i| i.live.is_none()).count()
+        let is_patch = |i: &&Item| i.msgs.first().is_some_and(|m| m.first() == Some(&0xF0));
+        self.items.iter().filter(is_patch).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -189,6 +209,24 @@ mod tests {
         assert_eq!(q.next(t + PATCH_PAUSE).unwrap().len(), 5);
         assert!(q.is_empty());
         assert!(q.next(t + PATCH_PAUSE * 2).is_none());
+    }
+
+    #[test]
+    fn program_change_follows_a_stored_patch() {
+        let mut q = SendQueue::default();
+        let t = Instant::now();
+        q.push_patch(&patch(3), Mode::Save);
+        q.push_program(2, 4);
+        assert_eq!(q.next(t).unwrap()[0].len(), PATCH_LEN);
+        assert!(q.next(t).is_none(), "waits for the EWI to store it");
+        assert_eq!(q.next(t + PATCH_PAUSE).unwrap(), vec![vec![0xC2, 3]]);
+    }
+
+    #[test]
+    fn program_numbers_follow_internal_numbering() {
+        assert_eq!(program_change(0, 68), vec![0xC0, 67]);
+        assert_eq!(program_change(0, 1), vec![0xC0, 0]);
+        assert_eq!(program_change(0, 0), vec![0xC0, 99]);
     }
 
     #[test]

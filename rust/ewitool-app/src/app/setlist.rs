@@ -1,6 +1,7 @@
 //! The setlist panel: named lists of patches to play through on stage,
-//! shown beside any tab (View ▸ Show Setlist). Picking an entry sends its
-//! patch to the EWI's edit buffer, so nothing on the EWI is overwritten.
+//! shown beside any tab (View ▸ Show Setlist). Picking an entry selects its
+//! patch's slot on the EWI with a Program Change; a patch that isn't on the
+//! EWI is first stored in an empty slot (never over the player's patches).
 //! The lists themselves are `ewitool_core::setlist`.
 
 use eframe::egui::{self, vec2, Align, Button, Layout, RichText, Sense, Ui};
@@ -18,6 +19,7 @@ impl App {
     /// (Re)load the setlists from the library folder, keeping the one shown.
     pub(super) fn load_setlists(&mut self) {
         self.setlist_active = None;
+        self.slot_ledger = ewitool_core::setlist::SlotLedger::load(self.prefs.library());
         match Setlists::load(self.prefs.library()) {
             Ok(s) => self.setlists = s,
             Err(e) => {
@@ -93,24 +95,62 @@ impl App {
         }
     }
 
-    /// Play entry `i` of the setlist shown: send it to the EWI's edit buffer.
+    /// Play entry `i` of the setlist shown. If its patch is in one of the
+    /// EWI's slots, select that slot (Program Change). If not (edited, or
+    /// from the Patch Library), store it in a free slot first (see
+    /// `SlotLedger::pick`), then select it. The EWI's patches are fetched
+    /// first when EWITool2 doesn't know them yet.
     pub(super) fn play_setlist_entry(&mut self, i: usize) {
-        let Some(entry) = self
-            .setlist_index()
-            .and_then(|l| self.setlists.get(l))
-            .and_then(|l| l.entries.get(i))
-            .cloned()
-        else {
+        let Some(list) = self.setlist_index().and_then(|l| self.setlists.get(l)) else {
             return;
         };
+        let Some(entry) = list.entries.get(i).cloned() else {
+            return;
+        };
+        let keep: Vec<Patch> = list.entries.iter().map(|e| e.patch.clone()).collect();
         self.setlist_active = Some(i);
         let title = entry.title();
-        if self.ewi_ready() {
-            self.patch_out.push((entry.patch, Mode::Edit));
-            self.set_status(format!("{title} sent to the EWI"));
-        } else {
+        if !self.ewi_ready() {
             self.set_status(format!("{title}: connect the EWI to play it"));
+            return;
         }
+        let bank = match &mut self.bank {
+            Some(bank) if self.bank_on_ewi => bank,
+            _ => {
+                if self.fetch.is_none() && self.send.is_empty() {
+                    self.fetch = Some(ewitool_core::fetch::Fetcher::new());
+                }
+                self.setlist_pending = Some(i);
+                self.set_status(format!(
+                    "{title}: finding out which patches are on the EWI first…"
+                ));
+                return;
+            }
+        };
+        let slot = match bank.find(&entry.patch) {
+            Some(slot) => {
+                self.set_status(format!("{title}: patch #{slot}"));
+                slot
+            }
+            None => {
+                let Some(slot) = self.slot_ledger.pick(bank, &keep) else {
+                    self.set_status(format!(
+                        "{title} isn't on the EWI, and it has no empty slot to store it in"
+                    ));
+                    return;
+                };
+                bank.set(slot, entry.patch.clone());
+                let stored = bank.get(slot).cloned().expect("just stored");
+                let name = stored.name();
+                self.patch_out.push((stored, Mode::Save));
+                if let Err(e) = self.slot_ledger.record(slot, &name) {
+                    self.setlist_error(e);
+                }
+                self.set_status(format!("{title}: stored in empty slot #{slot}"));
+                slot
+            }
+        };
+        self.program_out = Some(slot as u8);
     }
 
     /// Previous (-1) or next (+1) entry.

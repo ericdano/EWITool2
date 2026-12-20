@@ -85,6 +85,20 @@ impl Bank {
         self.slots.iter().flatten().cloned().collect()
     }
 
+    /// The slot holding the same sound as `patch` (see
+    /// [`Patch::same_sound`]), the lowest if several do.
+    pub fn find(&self, patch: &Patch) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|p| p.same_sound(patch)))
+    }
+
+    /// Whether a slot holds nothing worth keeping: never filled, or the
+    /// blank patch named [`EMPTY_NAME`] that stands for an empty slot.
+    pub fn is_free(&self, slot: usize) -> bool {
+        self.get(slot).is_none_or(|p| p.name().trim() == EMPTY_NAME)
+    }
+
     pub fn len(&self) -> usize {
         self.slots.iter().flatten().count()
     }

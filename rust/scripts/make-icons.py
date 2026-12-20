@@ -8,6 +8,8 @@ Default source: rust/ewitool-app/assets/icons/icon-source.png (ideally
   logo.png   256 px, the window icon (built into the app)
   logo.icns  macOS app icon (16-1024 px)
   logo.ico   Windows icon (16-256 px)
+  logo-ios.png  1024 px iPad/iPhone icon: the artwork, full bleed and
+             opaque (iOS draws its own rounded corners)
 
 The artwork is placed on macOS's standard icon shape: a rounded square
 824 px wide on a 1024 px transparent canvas, with a soft shadow, so it
@@ -44,6 +46,10 @@ def rounded_icon(source: Image.Image) -> Image.Image:
 
 def main() -> None:
     source = Path(sys.argv[1]) if len(sys.argv) > 1 else ICONS / "icon-source.png"
+    # iOS/iPadOS: the artwork itself, full bleed and opaque (iOS rounds it).
+    Image.open(source).convert("RGB").resize((CANVAS, CANVAS), Image.LANCZOS).save(
+        ICONS / "logo-ios.png"
+    )
     icon = rounded_icon(Image.open(source))
 
     icon.resize((256, 256), Image.LANCZOS).save(ICONS / "logo.png")
@@ -58,7 +64,7 @@ def main() -> None:
         out = Path(tmp) / "logo.icns"
         subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(out)], check=True)
         shutil.copy(out, ICONS / "logo.icns")
-    print(f"Wrote logo.png, logo.ico and logo.icns in {ICONS}")
+    print(f"Wrote logo.png, logo.ico, logo.icns and logo-ios.png in {ICONS}")
 
 
 if __name__ == "__main__":

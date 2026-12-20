@@ -370,6 +370,17 @@ impl Patch {
         Ok(())
     }
 
+    /// Whether `other` is the same sound: every byte equal apart from the
+    /// mode and slot number, which change as a patch is sent and stored.
+    pub fn same_sound(&self, other: &Patch) -> bool {
+        let (mut a, mut b) = (self.to_bytes(), other.to_bytes());
+        for bytes in [&mut a, &mut b] {
+            bytes[off::MODE] = 0;
+            bytes[off::INTERNAL_NUM] = 0;
+        }
+        a == b
+    }
+
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode as u8;
     }
