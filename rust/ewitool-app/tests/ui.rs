@@ -804,3 +804,99 @@ fn disabled(h: &Harness<'_, App>, label: &str) -> bool {
     use egui_kittest::kittest::NodeT;
     h.get_by_label(label).accesskit_node().is_disabled()
 }
+
+/// A phone-sized window (390 x 844 pt, portrait).
+fn phone(lib: &Path) -> Harness<'static, App> {
+    let lib = lib.to_path_buf();
+    Harness::builder()
+        .with_size([390.0, 844.0])
+        .with_step_dt(1.0 / 60.0)
+        .build_eframe(move |_cc| App::with_library(Some(lib)))
+}
+
+#[test]
+fn phone_layout() {
+    let lib = sample_library();
+    let mut h = phone(lib.path());
+    h.run();
+    h.get_by_label("No patches from the EWI yet");
+    shot(&mut h, "phone-1-ewi-empty");
+
+    // Short tab names; lists stacked.
+    h.get_by_label("Sets").click();
+    h.run();
+    h.get_by_label("Demo Set.syx").click();
+    h.run();
+    shot(&mut h, "phone-4-sets");
+    h.get_by_label("Load into EWI").click();
+    h.run();
+    shot(&mut h, "phone-5-dialog");
+    h.get_by_label("OK").click();
+    h.run();
+    h.get_by_label("Sax Lead");
+    shot(&mut h, "phone-2-ewi");
+
+    h.get_by_label("Library").click();
+    h.run();
+    h.get_by_label("Clarinet").click();
+    h.run();
+    shot(&mut h, "phone-3-library");
+
+    // The setlist is a page of its own, with a bar to step through it.
+    h.get_by_label("Setlist").click();
+    h.run();
+    h.get_by_label("+  Add Clarinet").click();
+    h.run();
+    shot(&mut h, "phone-6-setlist");
+    // The EWI tab (not the EWI menu above it, nor the status bar).
+    let tab = h
+        .query_all_by_label("EWI")
+        .find(|n| (50.0..120.0).contains(&n.rect().top()))
+        .expect("EWI tab");
+    tab.click();
+    h.run();
+    h.get_by_label("Setlist: 1 entry");
+    shot(&mut h, "phone-7-bar");
+
+    h.get_by_label("Warm Pad").click();
+    h.run();
+    h.get_by_label("Actions…").click();
+    h.run();
+    h.get_by_label("Edit").click();
+    h.run();
+    shot(&mut h, "phone-8-editor");
+
+    // Nothing runs off the right edge.
+    for title in ["Oscillator 1", "Chorus", "Bite & Levels"] {
+        let r = h.get_by_label(title).rect();
+        assert!(r.left() >= 0.0 && r.left() < 390.0, "{title}: {r:?}");
+    }
+}
+
+#[test]
+fn try_demo_without_an_ewi() {
+    let lib = tempfile::tempdir().unwrap();
+    let mut h = harness(lib.path());
+    h.run();
+    h.get_by_label("Try Demo").click();
+    h.run();
+    h.get_by_label("Saw Lead");
+    h.get_by_label("Demo mode (not connected)");
+    shot(&mut h, "demo-1-ewi");
+    // The sample set and demo setlist were added to the library folder.
+    assert!(lib.path().join("Sample Patches.syx").exists());
+    assert!(lib.path().join("Setlists/Demo Gig.syx").exists());
+    h.get_by_label("Ballad").click();
+    h.run();
+    h.get_by_label_contains("would switch to patch #2");
+    // Leaving demo mode empties the EWI tab again.
+    // The EWI menu (the top one; the status bar also says EWI).
+    h.get_all_by_label("EWI")
+        .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .unwrap()
+        .click();
+    h.run();
+    h.get_by_label("Exit Demo").click();
+    h.run();
+    h.get_by_label("No patches from the EWI yet");
+}

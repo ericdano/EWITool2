@@ -44,6 +44,8 @@ struct Ctl<'a> {
     out: &'a mut Vec<LiveControl>,
     /// Current zoom of the editor (see [`patch_editor`]).
     scale: f32,
+    /// Phone-width editor: big panels wrap onto two rows.
+    narrow: bool,
 }
 
 impl Ctl<'_> {
@@ -349,7 +351,7 @@ fn osc_panel(ctl: &mut Ctl, ui: &mut Ui, title: &str, o: &mut Osc, n: u8, xfade:
             }
             return;
         }
-        ui.horizontal_top(|ui| {
+        let first = |ui: &mut Ui, ctl: &mut Ctl, o: &mut Osc| {
             column(ui, "Pitch", |ui| {
                 row(ui, |ui| {
                     ctl.choice(ui, "Octave", &mut o.octave, &signed(-2..=2), 62, n, 0);
@@ -364,6 +366,8 @@ fn osc_panel(ctl: &mut Ctl, ui: &mut Ui, title: &str, o: &mut Osc, n: u8, xfade:
             ctl.vslider(ui, "Saw", &mut o.sawtooth, n, 5);
             ctl.vslider(ui, "Tri", &mut o.triangle, n, 6);
             ctl.vslider(ui, "Sqr", &mut o.square, n, 7);
+        };
+        let pwm = |ui: &mut Ui, ctl: &mut Ctl, o: &mut Osc| {
             column(ui, "PWM", |ui| {
                 row(ui, |ui| {
                     ctl.knob(ui, "Width", &mut o.pulse_width, FULL, n, 8);
@@ -371,6 +375,8 @@ fn osc_panel(ctl: &mut Ctl, ui: &mut Ui, title: &str, o: &mut Osc, n: u8, xfade:
                 });
                 ctl.knob(ui, "Depth", &mut o.pwm_depth, FULL, n, 10);
             });
+        };
+        let second = |ui: &mut Ui, ctl: &mut Ctl, o: &mut Osc| {
             column(ui, "Sweep", |ui| {
                 ctl.knob(ui, "Time", &mut o.sweep_time, FULL, n, 12);
                 ctl.knob(ui, "Depth", &mut o.sweep_depth, FULL, n, 11);
@@ -386,7 +392,20 @@ fn osc_panel(ctl: &mut Ctl, ui: &mut Ui, title: &str, o: &mut Osc, n: u8, xfade:
                 });
             });
             ctl.vslider(ui, "Vol", &mut o.level, n, 17);
-        });
+        };
+        if ctl.narrow {
+            ui.horizontal_top(|ui| first(ui, ctl, o));
+            ui.horizontal_top(|ui| {
+                pwm(ui, ctl, o);
+                second(ui, ctl, o);
+            });
+        } else {
+            ui.horizontal_top(|ui| {
+                first(ui, ctl, o);
+                pwm(ui, ctl, o);
+                second(ui, ctl, o);
+            });
+        }
     });
 }
 
@@ -400,14 +419,16 @@ fn filter_panel(
     n: u8,
     link: Option<(&mut u8, u8)>,
 ) {
+    let narrow = ctl.narrow;
+    let mut link = link;
     panel(ui, title, |ui| {
-        ui.horizontal_top(|ui| {
+        let mut first = |ui: &mut Ui, ctl: &mut Ctl, f: &mut Filter| {
             column(ui, "", |ui| {
                 let types = opts(&["Low Pass", "High Pass", "Band Pass", "Notch", "Off"]);
                 ctl.choice(ui, "Type", &mut f.mode, &types, 0, n, 0);
-                if let Some((v, index)) = link {
+                if let Some((v, index)) = link.as_mut() {
                     let routes = opts(&["1-only", "Linked", "Both"]);
-                    ctl.choice(ui, "Routing", v, &routes, 0, NRPN_MISC, index);
+                    ctl.choice(ui, "Routing", v, &routes, 0, NRPN_MISC, *index);
                 }
             });
             column(ui, "Filter", |ui| {
@@ -421,6 +442,8 @@ fn filter_panel(
                 ctl.knob(ui, "Mod", &mut f.breath_mod, FULL, n, 4);
                 ctl.knob(ui, "Curve", &mut f.breath_curve, FULL, n, 11);
             });
+        };
+        let second = |ui: &mut Ui, ctl: &mut Ctl, f: &mut Filter| {
             column(ui, "LFO", |ui| {
                 row(ui, |ui| {
                     ctl.knob(ui, "Freq", &mut f.lfo_freq, FULL, n, 5);
@@ -435,7 +458,16 @@ fn filter_panel(
                 ctl.knob(ui, "Time", &mut f.sweep_time, FULL, n, 10);
                 ctl.knob(ui, "Depth", &mut f.sweep_depth, FULL, n, 9);
             });
-        });
+        };
+        if narrow {
+            ui.horizontal_top(|ui| first(ui, ctl, f));
+            ui.horizontal_top(|ui| second(ui, ctl, f));
+        } else {
+            ui.horizontal_top(|ui| {
+                first(ui, ctl, f);
+                second(ui, ctl, f);
+            });
+        }
     });
 }
 
@@ -446,6 +478,8 @@ const SLIDER_WIDTH: f32 = 76.0;
 /// Never shrink below this, even in a very narrow window (it scrolls
 /// sideways instead).
 const MIN_SCALE: f32 = 0.6;
+/// Editor width (points) below which the oscillator panels wrap.
+const NARROW: f32 = 480.0;
 /// Size changes (in points at 100%) small enough to ignore; see `Flow::place`.
 const SIZE_SLACK: f32 = 3.0;
 /// Space between panels at 100% size.
@@ -546,11 +580,17 @@ pub fn patch_editor(ui: &mut Ui, p: &mut Patch, out: &mut Vec<LiveControl>, size
     // Leave room for the vertical scroll bar.
     let width = ui.available_width() - 20.0;
     let scale = widest.map_or(size, |w| size.min(width / w)).max(MIN_SCALE);
+    // Too narrow for the oscillators at a readable size (a phone): wrap
+    // them, and stack panels without stretching them to equal heights.
+    let narrow = width < NARROW;
     scale_style(ui, scale);
 
     ui.data_mut(|d| d.insert_temp(body_max_id(), 0.0_f32));
+    if narrow {
+        ui.data_mut(|d| d.insert_temp(body_target_id(), 0.0_f32));
+    }
 
-    let mut ctl = Ctl { out, scale };
+    let mut ctl = Ctl { out, scale, narrow };
     let ctl = &mut ctl;
 
     let mut flow = None;
@@ -733,7 +773,7 @@ pub fn patch_editor(ui: &mut Ui, p: &mut Patch, out: &mut Vec<LiveControl>, size
     }
     let tallest: f32 = ui.data(|d| d.get_temp(body_max_id())).unwrap_or(0.0);
     let target: Option<f32> = ui.data(|d| d.get_temp(body_target_id()));
-    if target.is_none_or(|t| (t - tallest).abs() > SIZE_SLACK) {
+    if !narrow && target.is_none_or(|t| (t - tallest).abs() > SIZE_SLACK) {
         ui.data_mut(|d| d.insert_temp(body_target_id(), tallest));
         ui.ctx().request_repaint();
     }

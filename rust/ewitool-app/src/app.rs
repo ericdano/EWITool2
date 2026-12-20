@@ -176,6 +176,7 @@ pub enum Command {
     About,
     CheckUpdates,
     ToggleSetlist,
+    Demo,
 }
 
 /// What the menus should show as enabled, checked or labelled right now.
@@ -183,6 +184,9 @@ pub enum Command {
 pub struct MenuState {
     pub check_ewi: bool,
     pub fetch_all: bool,
+    /// Try Demo / Exit Demo (only without an EWI).
+    pub demo_enabled: bool,
+    pub demo_label: &'static str,
     pub patch: bool,
     pub store_label: &'static str,
     pub theme: egui::ThemePreference,
@@ -365,8 +369,13 @@ pub struct App {
     setlist_pending: Option<usize>,
     /// A Program Change (slot) to send after this frame's patches.
     program_out: Option<u8>,
+    /// Phone-sized window (see [`App::is_compact`]): short tab names, the
+    /// setlist full screen, lists stacked.
+    compact: bool,
     /// Setlists from the library folder (`setlist.rs`).
     setlists: Setlists,
+    /// Demo mode: sample patches, no EWI (see `start_demo`).
+    demo: bool,
     /// The setlist entry played last.
     setlist_active: Option<usize>,
 }
@@ -449,11 +458,13 @@ impl App {
             update_open: false,
             quitting: false,
             setlists: Setlists::in_memory(),
+            demo: false,
             setlist_active: None,
             slot_ledger: Default::default(),
             bank_on_ewi: false,
             setlist_pending: None,
             program_out: None,
+            compact: false,
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
@@ -688,6 +699,55 @@ impl App {
         self.patch_out.push((patch.clone(), Mode::Edit));
         self.editor = Some(Editor::new(Source::Slot(slot), patch));
         self.tab = Tab::Editor;
+    }
+
+    /// Dev aid for screenshots: `EWITOOL_LOAD=<set.syx>` puts a patch set
+    /// from the library folder on the EWI tab (offline), `EWITOOL_SELECT=<n>`
+    /// selects a slot, `EWITOOL_EDIT=<n>` opens it in the editor,
+    /// `EWITOOL_SCRATCH=<n>` selects a Patch Library entry, `EWITOOL_SET=<set.syx>`
+    /// (+ `EWITOOL_SET_PATCH=<n>`) selects a patch set,
+    /// `EWITOOL_TAB=ewi|library|sets|editor` picks the tab and
+    /// `EWITOOL_SETLIST=0|1` hides or shows the setlist.
+    fn screenshot_setup(&mut self) {
+        let var = |k: &str| std::env::var(k).ok();
+        if let (Some(name), Some(dir)) = (var("EWITOOL_LOAD"), self.prefs.library()) {
+            match patch_set::load_syx(&dir.join(&name)) {
+                Ok(patches) => {
+                    self.bank = Some(Bank::from_patches(patches));
+                    self.bank_on_ewi = false;
+                    self.bank_replaced();
+                }
+                Err(e) => self.set_status(format!("{name}: {e}")),
+            }
+        }
+        let slot = |k: &str| var(k).and_then(|s| s.parse::<usize>().ok());
+        if let Some(n) = slot("EWITOOL_SELECT") {
+            self.bank_sel = Some(n);
+        }
+        if let Some(n) = slot("EWITOOL_SCRATCH") {
+            self.scratch_sel = Some(n);
+        }
+        if let Some(name) = var("EWITOOL_SET") {
+            self.select_set_named(&name);
+            self.library.selected_patch = slot("EWITOOL_SET_PATCH");
+        }
+        if let Some(n) = slot("EWITOOL_EDIT") {
+            self.bank_sel = Some(n);
+            self.open_slot_editor(n);
+        }
+        if let Some(tab) = var("EWITOOL_TAB") {
+            self.tab = match tab.as_str() {
+                "library" => Tab::Scratchpad,
+                "sets" => Tab::Library,
+                "editor" => Tab::Editor,
+                _ => Tab::CurrentSet,
+            };
+        }
+        if let Some(show) = var("EWITOOL_SETLIST") {
+            if (show == "1") != self.prefs.show_setlist() {
+                self.toggle_setlist();
+            }
+        }
     }
 
     fn open_scratch_editor(&mut self, ix: usize) {
@@ -992,6 +1052,12 @@ impl App {
                 };
                 if self.ewi == EwiStatus::Ewi4000s && was != EwiStatus::Ewi4000s {
                     self.set_status("EWI4000s found");
+                    if std::mem::take(&mut self.demo) {
+                        // The sample patches aren't what's on the EWI.
+                        self.bank = None;
+                        self.bank_replaced();
+                        self.set_status("EWI4000s found: demo mode ended");
+                    }
                 }
             }
         }
@@ -1025,6 +1091,7 @@ impl App {
                 let bank = self.fetch.take().unwrap().into_bank();
                 self.bank = Some(bank);
                 self.bank_on_ewi = true;
+                self.demo = false;
                 self.bank_replaced();
                 self.set_status("Fetched 100 patches from the EWI");
                 // Fetched to play a setlist entry: stay where the player is.
@@ -1143,6 +1210,9 @@ impl App {
     }
 
     fn ewi_label(&self) -> String {
+        if self.demo && !self.ewi_ready() {
+            return "Demo mode (not connected)".into();
+        }
         match &self.ewi {
             EwiStatus::NotConnected => "Not connected".into(),
             EwiStatus::Checking(_) => "Checking…".into(),
@@ -1157,6 +1227,8 @@ impl App {
         MenuState {
             check_ewi: self.midi.is_connected(),
             fetch_all: self.ewi_ready() && self.send.is_empty(),
+            demo_enabled: !self.ewi_ready(),
+            demo_label: if self.demo { "Exit Demo" } else { "Try Demo" },
             patch: self.editing() && self.dialog.is_none(),
             store_label: self.store_label(),
             theme: self.prefs.theme(),
@@ -1179,6 +1251,16 @@ impl App {
             Command::CheckEwi => {
                 if self.midi.is_connected() {
                     self.start_id_check();
+                }
+            }
+            Command::Demo => {
+                if self.demo {
+                    self.demo = false;
+                    self.bank = None;
+                    self.bank_replaced();
+                    self.set_status("Demo mode ended");
+                } else {
+                    self.start_demo();
                 }
             }
             Command::FetchAll => {
@@ -1246,6 +1328,14 @@ impl App {
                     .clicked()
                 {
                     cmd = Some(Command::FetchAll);
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(state.demo_enabled, Button::new(state.demo_label))
+                    .on_hover_text("Sample patches to try EWITool2 without an EWI")
+                    .clicked()
+                {
+                    cmd = Some(Command::Demo);
                 }
             });
             ui.add_enabled_ui(state.patch, |ui| {
@@ -1319,6 +1409,12 @@ impl App {
     }
 
     /// One-click switch between light and dark.
+    /// A window this size gets the compact layout: phones in either
+    /// orientation, and very small desktop windows.
+    pub fn is_compact(size: egui::Vec2) -> bool {
+        size.x < 700.0 || size.y < 500.0
+    }
+
     fn theme_toggle(&mut self, ui: &mut Ui) {
         let (label, theme) = if ui.visuals().dark_mode {
             ("Light mode", egui::ThemePreference::Light)
@@ -1485,6 +1581,7 @@ impl App {
     fn tab_bar(&mut self, ui: &mut Ui) {
         let editing = self.bank.is_some() || self.editor.is_some();
         let mut picked = None;
+        let (mut hide_sheet, mut show_sheet) = (false, false);
         let p = theme::palette(ui);
         egui::Frame::new()
             .fill(p.control)
@@ -1493,24 +1590,42 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
-                    for (tab, label, enabled) in [
-                        (Tab::CurrentSet, "On the EWI", true),
-                        (Tab::Scratchpad, "Patch Library", true),
-                        (Tab::Library, "Patch Sets", true),
-                        (Tab::Editor, "Patch Editor", editing),
+                    let pad = if self.compact { 9.0 } else { 14.0 };
+                    ui.spacing_mut().button_padding = egui::vec2(pad, 6.0);
+                    let compact = self.compact;
+                    let sheet = compact && self.prefs.show_setlist();
+                    for (tab, label, short, enabled) in [
+                        (Tab::CurrentSet, "On the EWI", "EWI", true),
+                        (Tab::Scratchpad, "Patch Library", "Library", true),
+                        (Tab::Library, "Patch Sets", "Sets", true),
+                        (Tab::Editor, "Patch Editor", "Editor", editing),
                     ] {
-                        let r = ui.add_enabled(enabled, Button::selectable(self.tab == tab, label));
+                        let text = if compact { short } else { label };
+                        let on = self.tab == tab && !sheet;
+                        let r = ui.add_enabled(enabled, Button::selectable(on, text));
                         let r = r.on_disabled_hover_text(
                             "Fetch the EWI's patches or load a patch set first, or \
                              open a Patch Library patch",
                         );
-                        if r.clicked() && self.tab != tab {
-                            picked = Some(tab);
+                        if r.clicked() {
+                            if sheet {
+                                hide_sheet = true;
+                            }
+                            if self.tab != tab {
+                                picked = Some(tab);
+                            }
                         }
+                    }
+                    // Compact: the setlist is a page of its own.
+                    if compact && ui.add(Button::selectable(sheet, "Setlist")).clicked() {
+                        show_sheet = !sheet;
+                        hide_sheet = sheet;
                     }
                 })
             });
+        if hide_sheet || show_sheet {
+            self.toggle_setlist();
+        }
         if let Some(tab) = picked {
             self.navigate(After::Tab(tab));
         }
@@ -1529,6 +1644,7 @@ impl App {
             ui.label(RichText::new("EWI").weak());
             ui.label(self.ewi_label());
             ui.add_space(14.0);
+            let details = if self.compact { 0 } else { 3 };
             for (label, value) in [
                 (
                     "MIDI In",
@@ -1539,7 +1655,10 @@ impl App {
                     self.midi.out_name().unwrap_or("Not set").to_string(),
                 ),
                 ("Patch Library:", format!("{} patches", self.scratch.len())),
-            ] {
+            ]
+            .into_iter()
+            .take(details)
+            {
                 ui.label(RichText::new(label).weak());
                 ui.label(value);
                 ui.add_space(14.0);
@@ -1571,33 +1690,47 @@ impl App {
         let sel = self.scratch_sel.filter(|&i| i < names.len());
         let mut clicked = None;
         let mut button = None;
-        ui.horizontal_top(|ui| {
-            let size = egui::vec2(
-                (ui.available_width() - 180.0).max(200.0),
-                ui.available_height(),
-            );
-            ui.allocate_ui(size, |ui| {
-                clicked = select_list(ui, "scratch", &names, sel, size.y - 20.0);
-            });
-            ui.vertical(|ui| {
-                for (label, enabled) in [
-                    ("Open in Patch Editor", sel.is_some()),
-                    ("Preview", sel.is_some()),
-                    ("Clear", !names.is_empty()),
-                    ("Delete", sel.is_some()),
-                    ("Rename…", sel.is_some()),
-                    ("View in Hex", sel.is_some()),
-                    ("Export…", sel.is_some()),
-                ] {
-                    if ui
-                        .add_enabled(enabled, Button::new(label).min_size(egui::vec2(150.0, 0.0)))
-                        .clicked()
-                    {
+        let buttons = [
+            ("Open in Patch Editor", sel.is_some()),
+            ("Preview", sel.is_some()),
+            ("Clear", !names.is_empty()),
+            ("Delete", sel.is_some()),
+            ("Rename…", sel.is_some()),
+            ("View in Hex", sel.is_some()),
+            ("Export…", sel.is_some()),
+        ];
+        if self.compact {
+            // Buttons wrap under the list (taller rows for fingers).
+            let list_h = (ui.available_height() - 110.0).max(120.0);
+            clicked = select_list(ui, "scratch", &names, sel, list_h);
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (label, enabled) in buttons {
+                    let b = Button::new(label).min_size(egui::vec2(0.0, 32.0));
+                    if ui.add_enabled(enabled, b).clicked() {
                         button = Some(label);
                     }
                 }
             });
-        });
+        } else {
+            ui.horizontal_top(|ui| {
+                let size = egui::vec2(
+                    (ui.available_width() - 180.0).max(200.0),
+                    ui.available_height(),
+                );
+                ui.allocate_ui(size, |ui| {
+                    clicked = select_list(ui, "scratch", &names, sel, size.y - 20.0);
+                });
+                ui.vertical(|ui| {
+                    for (label, enabled) in buttons {
+                        let b = Button::new(label).min_size(egui::vec2(150.0, 0.0));
+                        if ui.add_enabled(enabled, b).clicked() {
+                            button = Some(label);
+                        }
+                    }
+                });
+            });
+        }
         if let Some((i, double)) = clicked {
             self.scratch_sel = Some(i);
             if double {
@@ -1655,10 +1788,23 @@ impl App {
         let (mut change, mut rescan) = (false, false);
         ui.horizontal(|ui| {
             ui.label("Library folder:");
-            match self.prefs.library() {
-                Some(dir) => ui.strong(dir.display().to_string()),
-                None => ui.strong("<Not Chosen>"),
-            };
+            if self.compact {
+                // No room for a path: it's on the hover text instead.
+                let dir = self.prefs.library().map(|d| d.display().to_string());
+                let r = ui.strong(if dir.is_some() {
+                    "Chosen"
+                } else {
+                    "<Not Chosen>"
+                });
+                if let Some(dir) = dir {
+                    r.on_hover_text(dir);
+                }
+            } else {
+                match self.prefs.library() {
+                    Some(dir) => ui.strong(dir.display().to_string()),
+                    None => ui.strong("<Not Chosen>"),
+                };
+            }
             change = ui.button("Change…").clicked();
             rescan = ui
                 .add_enabled(self.prefs.library().is_some(), Button::new("Rescan"))
@@ -1678,17 +1824,17 @@ impl App {
         let mut preview = false;
         let (mut set_clicked, mut patch_clicked) = (None, None);
 
-        ui.columns(2, |cols| {
-            let ui = &mut cols[0];
+        let ready = self.ewi_ready();
+        let mut sets_part = |ui: &mut Ui, list_h: f32| {
             ui.label(theme::title("Sets in this folder", 15.0))
                 .on_hover_text("Double-click a set to load it");
             set_clicked = select_list(ui, "sets", &self.library.sets, set_sel, list_h);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 import = ui.button("Import…").clicked();
                 let can_load = set_sel.is_some() && !patch_names.is_empty();
                 load = ui
                     .add_enabled(can_load, Button::new("Load into EWI"))
-                    .on_hover_text(if self.ewi_ready() {
+                    .on_hover_text(if ready {
                         "Send all the patches in this set to the EWI"
                     } else {
                         "Not connected to an EWI4000s, so this only loads the set \
@@ -1699,11 +1845,11 @@ impl App {
                     .add_enabled(set_sel.is_some(), Button::new("Delete"))
                     .clicked();
             });
-
-            let ui = &mut cols[1];
+        };
+        let mut patches_part = |ui: &mut Ui, list_h: f32| {
             ui.label(theme::title("Patches in this set", 15.0));
             patch_clicked = select_list(ui, "set_patches", &patch_names, patch_sel, list_h);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 copy = ui
                     .add_enabled(patch_sel.is_some(), Button::new("Copy to Patch Library"))
                     .clicked();
@@ -1712,7 +1858,19 @@ impl App {
                     .on_hover_text(PREVIEW_HELP)
                     .clicked();
             });
-        });
+        };
+        if self.compact {
+            // Stacked: sets above, the chosen set's patches below.
+            let h = ((ui.available_height() - 150.0) / 2.0).max(90.0);
+            sets_part(ui, h * 0.7);
+            ui.add_space(8.0);
+            patches_part(ui, h * 1.3);
+        } else {
+            ui.columns(2, |cols| {
+                sets_part(&mut cols[0], list_h);
+                patches_part(&mut cols[1], list_h);
+            });
+        }
 
         if change {
             self.choose_library();
@@ -1798,6 +1956,18 @@ impl App {
                     }
                 }
             });
+            if !self.ewi_ready() {
+                ui.add_space(20.0);
+                ui.label(RichText::new("No EWI at hand?").weak());
+                let demo = Button::new("Try Demo").min_size(egui::vec2(160.0, 32.0));
+                if ui
+                    .add(demo)
+                    .on_hover_text("Sample patches and a setlist; nothing is sent over MIDI")
+                    .clicked()
+                {
+                    self.start_demo();
+                }
+            }
         });
     }
 
@@ -1823,58 +1993,81 @@ impl App {
         let spacing = egui::vec2(6.0, 4.0);
         let label_w = 26.0;
         // 5 label + 5 button columns with 9 gaps between them.
-        let col_w =
-            ((ui.available_width() - 5.0 * label_w - 9.0 * spacing.x - 4.0) / 5.0).max(60.0);
-        let row_h = ((ui.available_height() - 50.0) / 20.0 - spacing.y).clamp(16.0, 60.0);
+        // Desktop: 5 columns of 20 filling the page. Compact: as many
+        // columns as fit, taller rows for fingers, scrolling.
+        let cols = if self.compact {
+            ((ui.available_width() / (label_w + 130.0)) as usize).clamp(2, 5)
+        } else {
+            5
+        };
+        let rows = NUM_PATCHES.div_ceil(cols);
+        let n = cols as f32;
+        let col_w = ((ui.available_width() - n * label_w - (2.0 * n - 1.0) * spacing.x - 16.0) / n)
+            .max(60.0);
+        let row_h = if self.compact {
+            34.0
+        } else {
+            ((ui.available_height() - 50.0) / 20.0 - spacing.y).clamp(16.0, 60.0)
+        };
+        let grid_h = (ui.available_height() - 50.0).max(100.0);
         let sel = self.bank_sel;
         let mut clicked = None;
         let mut double = None;
         let mut dropped = None;
         let mut over = None;
 
-        egui::Grid::new("bank_grid")
-            .num_columns(10)
-            .spacing(spacing)
-            .min_col_width(label_w)
+        egui::ScrollArea::vertical()
+            .id_salt("bank_scroll")
+            .max_height(grid_h)
+            .auto_shrink([false, true])
             .show(ui, |ui| {
-                for row in 0..20 {
-                    for col in 0..5 {
-                        let ix = col * 20 + row;
-                        ui.add_sized(
-                            [label_w, row_h],
-                            egui::Label::new(RichText::new(ix.to_string()).weak()),
-                        );
-                        // Only real patches can be dragged.
-                        let sense = if bank.get(ix).is_some() {
-                            Sense::click_and_drag()
-                        } else {
-                            Sense::click()
-                        };
-                        let button = Button::new(bank.name(ix))
-                            .truncate()
-                            .selected(sel == Some(ix))
-                            .sense(sense);
-                        let r = ui.add_sized([col_w, row_h], button);
-                        if r.drag_started() {
-                            egui::DragAndDrop::set_payload(ui.ctx(), ix);
-                        }
-                        if r.dragged() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-                        }
-                        if r.dnd_hover_payload::<usize>().is_some_and(|src| *src != ix) {
-                            over = Some((ix, r.rect));
-                        }
-                        if let Some(src) = r.dnd_release_payload::<usize>() {
-                            if *src != ix {
-                                dropped = Some((*src, ix));
+                egui::Grid::new("bank_grid")
+                    .num_columns(2 * cols)
+                    .spacing(spacing)
+                    .min_col_width(label_w)
+                    .show(ui, |ui| {
+                        for row in 0..rows {
+                            for col in 0..cols {
+                                let ix = col * rows + row;
+                                if ix >= NUM_PATCHES {
+                                    continue;
+                                }
+                                ui.add_sized(
+                                    [label_w, row_h],
+                                    egui::Label::new(RichText::new(ix.to_string()).weak()),
+                                );
+                                // Only real patches can be dragged.
+                                let sense = if bank.get(ix).is_some() {
+                                    Sense::click_and_drag()
+                                } else {
+                                    Sense::click()
+                                };
+                                let button = Button::new(bank.name(ix))
+                                    .truncate()
+                                    .selected(sel == Some(ix))
+                                    .sense(sense);
+                                let r = ui.add_sized([col_w, row_h], button);
+                                if r.drag_started() {
+                                    egui::DragAndDrop::set_payload(ui.ctx(), ix);
+                                }
+                                if r.dragged() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                }
+                                if r.dnd_hover_payload::<usize>().is_some_and(|src| *src != ix) {
+                                    over = Some((ix, r.rect));
+                                }
+                                if let Some(src) = r.dnd_release_payload::<usize>() {
+                                    if *src != ix {
+                                        dropped = Some((*src, ix));
+                                    }
+                                }
+                                if r.clicked() {
+                                    clicked = Some(ix);
+                                }
                             }
+                            ui.end_row();
                         }
-                        if r.clicked() {
-                            clicked = Some(ix);
-                        }
-                    }
-                    ui.end_row();
-                }
+                    });
             });
 
         // Dragging: outline the target; after holding, offer to copy.
@@ -2094,9 +2287,14 @@ impl App {
                 (Some(Source::Detached), _) => format!("{ed_name} (deleted from Patch Library)"),
                 _ => "Choose a patch…".to_string(),
             };
+            let combo_w = if self.compact {
+                (ui.available_width() - 16.0).min(300.0)
+            } else {
+                300.0
+            };
             let combo = ComboBox::from_id_salt("editor_patch")
                 .selected_text(text)
-                .width(300.0)
+                .width(combo_w)
                 .height(500.0);
             match &self.bank {
                 Some(bank) => {
@@ -2125,9 +2323,12 @@ impl App {
                     ui.colored_label(ui.visuals().warn_fg_color, "(edited)");
                 }
             }
-            ui.label(
-                RichText::new("Use the Patch menu to store, revert, generate or process.").weak(),
-            );
+            if !self.compact {
+                ui.label(
+                    RichText::new("Use the Patch menu to store, revert, generate or process.")
+                        .weak(),
+                );
+            }
         });
         if let Some(slot) = pick {
             self.navigate(After::OpenSlot(slot));
@@ -2183,9 +2384,11 @@ impl App {
             if r.changed() {
                 self.audio.set_breath(breath);
             }
-            ui.label(
-                RichText::new("Preview is EWITool2's approximation of the EWI's sound.").weak(),
-            );
+            if !self.compact {
+                ui.label(
+                    RichText::new("Preview is EWITool2's approximation of the EWI's sound.").weak(),
+                );
+            }
         });
         let Some(ed) = &self.editor else { return };
         if toggle {
@@ -2223,7 +2426,7 @@ impl App {
         let about_icon = self.about_icon.clone();
 
         let modal = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
-            ui.set_max_width(560.0);
+            ui.set_max_width(560.0_f32.min(ctx.content_rect().width() - 48.0));
             match &mut dialog {
                 Dialog::Message { title, text } => {
                     ui.heading(title.as_str());
@@ -2388,7 +2591,7 @@ impl App {
                             ui.add(
                                 egui::TextEdit::multiline(&mut hex.as_str())
                                     .font(egui::TextStyle::Monospace)
-                                    .desired_width(520.0),
+                                    .desired_width(520.0_f32.min(ui.available_width())),
                             );
                         });
                     close = ok_button(ui);
@@ -2402,7 +2605,7 @@ impl App {
                         ui.add_enabled(!empty, egui::TextEdit::singleline(name))
                             .labelled_by(label);
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let label = ui.label("Patch Library patch to paste:").id;
                         let names: Vec<String> =
                             self.scratch.patches().iter().map(Patch::name).collect();
@@ -2421,7 +2624,7 @@ impl App {
                             .labelled_by(label);
                     });
                     ui.add_space(8.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Edit").clicked() {
                             action = Some(Action::Edit(slot));
                         }
@@ -2572,6 +2775,7 @@ impl App {
                 }
                 self.bank = Some(bank);
                 self.bank_on_ewi = self.ewi_ready();
+                self.demo = false;
                 self.bank_replaced();
                 self.tab = Tab::CurrentSet;
             }
@@ -2822,6 +3026,7 @@ fn ok_cancel(ui: &mut Ui, ok: &str) -> Option<bool> {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.compact = Self::is_compact(ctx.content_rect().size());
         self.shortcuts(&ctx);
         self.setlist_keys(&ctx);
         if !self.theme_applied {
@@ -2830,6 +3035,7 @@ impl eframe::App for App {
             if std::env::var("EWITOOL_DIALOG").as_deref() == Ok("bluetooth") {
                 self.run_command(&ctx, Command::BluetoothMidi);
             }
+            self.screenshot_setup();
             theme::install(&ctx, self.prefs.look());
             ctx.set_theme(self.prefs.theme());
         }
@@ -2863,7 +3069,13 @@ impl eframe::App for App {
         egui::Panel::bottom("status")
             .frame(bar)
             .show(ui, |ui| self.status_bar(ui));
-        if self.prefs.show_setlist() {
+        // Compact: the setlist fills the page instead (below), and a bar at
+        // the bottom steps through it from any tab.
+        if self.compact {
+            if !self.prefs.show_setlist() {
+                self.setlist_bar(ui, bar);
+            }
+        } else if self.prefs.show_setlist() {
             // Wider for bigger entries (its own id per size, so a size
             // change brings its default width; still resizable).
             let k = self.prefs.setlist_scale();
@@ -2893,14 +3105,25 @@ impl eframe::App for App {
         let page = egui::Frame::new()
             .fill(p.bg)
             .inner_margin(egui::Margin::same(14));
+        let page = if self.compact {
+            page.inner_margin(egui::Margin::same(8))
+        } else {
+            page
+        };
         egui::CentralPanel::default().frame(page).show(ui, |ui| {
             ui.horizontal(|ui| {
                 self.tab_bar(ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.theme_toggle(ui);
-                });
+                if !self.compact {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.theme_toggle(ui);
+                    });
+                }
             });
-            ui.add_space(10.0);
+            ui.add_space(if self.compact { 6.0 } else { 10.0 });
+            if self.compact && self.prefs.show_setlist() {
+                self.setlist_panel(ui);
+                return;
+            }
             match self.tab {
                 Tab::Scratchpad => self.scratchpad_tab(ui),
                 Tab::Library => self.library_tab(ui),

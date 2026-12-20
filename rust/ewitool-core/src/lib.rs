@@ -3,6 +3,7 @@
 //! No GUI and no MIDI, so everything here is testable headless.
 
 pub mod bank;
+pub mod demo;
 pub mod edit;
 pub mod error;
 pub mod fetch;

@@ -110,6 +110,17 @@ impl App {
         let keep: Vec<Patch> = list.entries.iter().map(|e| e.patch.clone()).collect();
         self.setlist_active = Some(i);
         let title = entry.title();
+        if self.demo && !self.ewi_ready() {
+            // Show what would happen: select the slot holding the sound.
+            let slot = self.bank.as_ref().and_then(|b| b.find(&entry.patch));
+            self.bank_sel = slot.or(self.bank_sel);
+            let text = match slot {
+                Some(slot) => format!("{title}: the EWI would switch to patch #{slot} (demo)"),
+                None => format!("{title}: would be stored in an empty slot on the EWI (demo)"),
+            };
+            self.set_status(text);
+            return;
+        }
         if !self.ewi_ready() {
             self.set_status(format!("{title}: connect the EWI to play it"));
             return;
@@ -151,6 +162,55 @@ impl App {
             }
         };
         self.program_out = Some(slot as u8);
+    }
+
+    /// Demo mode: put the sample patches on the EWI tab (EWITool2's own copy;
+    /// nothing is sent), and add the sample set and a demo setlist to the
+    /// library folder unless they are there already. Ends when an EWI4000s
+    /// answers, or patches are fetched or loaded.
+    pub(super) fn start_demo(&mut self) {
+        use ewitool_core::demo;
+        let set = demo::patches();
+        self.bank = Some(ewitool_core::Bank::from_patches(set.clone()));
+        self.bank_on_ewi = false;
+        self.bank_replaced();
+        self.bank_sel = Some(0);
+        self.demo = true;
+        self.tab = Tab::CurrentSet;
+        if let Some(dir) = self.prefs.library().map(|d| d.to_path_buf()) {
+            let path = dir.join(demo::SET_NAME);
+            if !path.exists() && ewitool_core::patch_set::save_syx(&path, &set).is_ok() {
+                self.refresh_library();
+            }
+        }
+        if self.setlists.find(demo::SETLIST_NAME).is_none() {
+            if let Ok(list) = self.setlists.create(demo::SETLIST_NAME) {
+                for (i, (song, patch)) in demo::DEMO_GIG.iter().enumerate() {
+                    let Some(p) = demo::find(patch) else { continue };
+                    if self.setlists.add(list, p).is_ok() {
+                        let _ = self.setlists.set_song(list, i, song);
+                    }
+                }
+                self.show_setlist_named(Some(list));
+            }
+        }
+        if self.scratch.is_empty() {
+            for p in set.iter().take(6) {
+                if self.scratch.add(p.clone()).is_err() {
+                    break;
+                }
+            }
+        }
+        if !self.compact && !self.prefs.show_setlist() {
+            self.toggle_setlist();
+        }
+        self.set_status(format!(
+            "Demo mode: {} sample patches. Nothing is sent to an EWI.",
+            demo::patches()
+                .iter()
+                .filter(|p| p.name() != ewitool_core::bank::EMPTY_NAME)
+                .count()
+        ));
     }
 
     /// Previous (-1) or next (+1) entry.
@@ -259,6 +319,64 @@ impl App {
             self.setlist_error(e);
         }
         self.show_setlist_named(None);
+    }
+
+    /// Compact layout: ‹ Previous, the entry playing (tap for the whole
+    /// setlist), Next › along the bottom of every tab, for stepping through
+    /// the setlist on stage. Only while the setlist shown has entries.
+    pub(super) fn setlist_bar(&mut self, ui: &mut Ui, frame: egui::Frame) {
+        let Some(list) = self.setlist_index().and_then(|l| self.setlists.get(l)) else {
+            return;
+        };
+        let len = list.entries.len();
+        if len == 0 {
+            return;
+        }
+        let at = self.setlist_active;
+        let now = match at.and_then(|a| list.entries.get(a)) {
+            Some(e) => format!("{}. {}", at.unwrap_or(0) + 1, e.title()),
+            None if len == 1 => format!("{}: 1 entry", list.name),
+            None => format!("{}: {len} entries", list.name),
+        };
+        let mut step = 0;
+        let mut open = false;
+        egui::Panel::bottom("setlist_bar")
+            .frame(frame.inner_margin(egui::Margin::symmetric(8, 6)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let side = vec2(64.0, 40.0);
+                    if ui
+                        .add_enabled(at.is_some_and(|a| a > 0), Button::new("‹").min_size(side))
+                        .on_hover_text("Previous (Page Up)")
+                        .clicked()
+                    {
+                        step = -1;
+                    }
+                    let mid = vec2(ui.available_width() - side.x - 8.0, side.y);
+                    let label = RichText::new(now).family(theme::semibold()).size(16.0);
+                    if ui
+                        .add(Button::new(label).truncate().min_size(mid))
+                        .on_hover_text("Show the setlist")
+                        .clicked()
+                    {
+                        open = true;
+                    }
+                    let can_next = at.is_none_or(|a| a + 1 < len);
+                    if ui
+                        .add_enabled(can_next, theme::primary_button(ui, "›").min_size(side))
+                        .on_hover_text("Next (Page Down)")
+                        .clicked()
+                    {
+                        step = 1;
+                    }
+                });
+            });
+        if step != 0 {
+            self.step_setlist(step);
+        }
+        if open {
+            self.toggle_setlist();
+        }
     }
 
     /// The panel itself.

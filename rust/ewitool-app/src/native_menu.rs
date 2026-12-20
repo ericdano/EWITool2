@@ -26,6 +26,7 @@ pub struct NativeMenu {
     received: Receiver<MenuId>,
     check_ewi: MenuItem,
     fetch_all: MenuItem,
+    demo: MenuItem,
     store: MenuItem,
     /// Items enabled only while editing a patch.
     patch_items: Vec<MenuItem>,
@@ -61,6 +62,7 @@ impl NativeMenu {
         let bluetooth = item("Bluetooth MIDI…", Command::BluetoothMidi, None);
         let check_ewi = item("Check for EWI", Command::CheckEwi, None);
         let fetch_all = item("Fetch All Patches", Command::FetchAll, None);
+        let demo = item("Try Demo", Command::Demo, None);
 
         let store = item(
             "Store to EWI",
@@ -126,7 +128,7 @@ impl NativeMenu {
         let midi_menu = Submenu::new("MIDI", true);
         let _ = midi_menu.append_items(&[&ports, &bluetooth, &sep(), &check_ewi]);
         let ewi_menu = Submenu::new("EWI", true);
-        let _ = ewi_menu.append(&fetch_all);
+        let _ = ewi_menu.append_items(&[&fetch_all, &sep(), &demo]);
         let patch_menu = Submenu::new("Patch", true);
         let _ = patch_menu.append_items(&[&store, &revert, &copy, &sep(), &generate, &process]);
         let view_menu = Submenu::new("View", true);
@@ -170,6 +172,7 @@ impl NativeMenu {
             received,
             check_ewi,
             fetch_all,
+            demo,
             store,
             patch_items,
             patch_submenus: vec![generate, process],
@@ -201,6 +204,8 @@ impl NativeMenu {
         }
         self.check_ewi.set_enabled(state.check_ewi);
         self.fetch_all.set_enabled(state.fetch_all);
+        self.demo.set_enabled(state.demo_enabled);
+        self.demo.set_text(state.demo_label);
         for item in &self.patch_items {
             item.set_enabled(state.patch);
         }
