@@ -1219,12 +1219,9 @@ impl App {
                 {
                     cmd = Some(Command::Preferences);
                 }
-                // iOS apps don't quit themselves.
-                if !cfg!(target_os = "ios") {
-                    ui.separator();
-                    if ui.button("Exit").clicked() {
-                        cmd = Some(Command::Quit);
-                    }
+                ui.separator();
+                if ui.button("Exit").clicked() {
+                    cmd = Some(Command::Quit);
                 }
             });
             ui.menu_button("MIDI", |ui| {
@@ -1658,16 +1655,11 @@ impl App {
         let (mut change, mut rescan) = (false, false);
         ui.horizontal(|ui| {
             ui.label("Library folder:");
-            if cfg!(target_os = "ios") {
-                // The app's Documents folder, as the Files app names it.
-                ui.strong(format!("Files > On My iPad/iPhone > {APP_NAME}"));
-            } else {
-                match self.prefs.library() {
-                    Some(dir) => ui.strong(dir.display().to_string()),
-                    None => ui.strong("<Not Chosen>"),
-                };
-                change = ui.button("Change…").clicked();
-            }
+            match self.prefs.library() {
+                Some(dir) => ui.strong(dir.display().to_string()),
+                None => ui.strong("<Not Chosen>"),
+            };
+            change = ui.button("Change…").clicked();
             rescan = ui
                 .add_enabled(self.prefs.library().is_some(), Button::new("Rescan"))
                 .on_hover_text("Look in the folder again for new or removed patch sets")
@@ -2863,27 +2855,6 @@ impl eframe::App for App {
             .fill(p.surface)
             .stroke(egui::Stroke::new(1.0, p.border))
             .inner_margin(egui::Margin::symmetric(12, 6));
-        // iOS: keep everything clear of the home indicator, camera housing
-        // and rounded corners (egui's root covers the whole screen).
-        if let Some([top, left, bottom, right]) = crate::bluetooth::safe_insets() {
-            let edge = egui::Frame::new().fill(p.surface);
-            let sides = [
-                (top, egui::Panel::top("safe_top")),
-                (bottom, egui::Panel::bottom("safe_bottom")),
-                (left, egui::Panel::left("safe_left")),
-                (right, egui::Panel::right("safe_right")),
-            ];
-            for (size, panel) in sides {
-                if size > 0.0 {
-                    panel
-                        .frame(edge)
-                        .resizable(false)
-                        .exact_size(size)
-                        .show_separator_line(false)
-                        .show(ui, |_| {});
-                }
-            }
-        }
         if !self.has_native_menu() {
             egui::Panel::top("menu")
                 .frame(bar)

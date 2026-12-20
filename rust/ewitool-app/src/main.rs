@@ -53,8 +53,6 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    #[cfg(target_os = "ios")]
-    ios_log::init();
     // Started by an update: let the old version quit first.
     ewitool_app::update::after_launch();
 
@@ -71,7 +69,6 @@ fn main() -> eframe::Result {
         app::APP_NAME,
         eframe::NativeOptions {
             viewport,
-            wgpu_options: wgpu_options(),
             ..Default::default()
         },
         Box::new(|cc| {
@@ -84,52 +81,4 @@ fn main() -> eframe::Result {
             Ok(Box::new(app))
         }),
     )
-}
-
-/// Ask the GPU for exactly the limits it has: egui-wgpu's defaults ask for
-/// more than the iOS simulator offers (max_inter_stage_shader_variables).
-#[cfg(target_os = "ios")]
-fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
-    use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupCreateNew};
-    use std::sync::Arc;
-    eframe::egui_wgpu::WgpuConfiguration {
-        wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
-            device_descriptor: Arc::new(|adapter| wgpu::DeviceDescriptor {
-                label: Some("egui wgpu device"),
-                required_limits: adapter.limits(),
-                ..Default::default()
-            }),
-            // eframe fills in the display handle.
-            ..WgpuSetupCreateNew::without_display_handle()
-        }),
-        ..Default::default()
-    }
-}
-
-#[cfg(not(target_os = "ios"))]
-fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
-    Default::default()
-}
-
-/// iOS has no terminal: send eframe/wgpu warnings and errors to stderr,
-/// which `xcrun simctl launch --console` and Xcode show.
-#[cfg(target_os = "ios")]
-mod ios_log {
-    struct Stderr;
-    impl log::Log for Stderr {
-        fn enabled(&self, m: &log::Metadata) -> bool {
-            m.level() <= log::Level::Warn
-        }
-        fn log(&self, r: &log::Record) {
-            if self.enabled(r.metadata()) {
-                eprintln!("[{} {}] {}", r.level(), r.target(), r.args());
-            }
-        }
-        fn flush(&self) {}
-    }
-    pub fn init() {
-        if log::set_logger(&Stderr).is_ok() {
-            log::set_max_level(log::LevelFilter::Warn);
-        }
-    }
 }

@@ -1401,7 +1401,6 @@ dependencies = [
 name = "ewitool-app"
 version = "1.1.1"
 dependencies = [
- "block2 0.6.2",
  "cpal",
  "crc32fast",
  "directories",
@@ -1411,7 +1410,6 @@ dependencies = [
  "ewitool-core",
  "ewitool-synth",
  "fastrand",
- "log",
  "midir",
  "miniz_oxide 0.8.9",
  "muda",
@@ -1422,7 +1420,6 @@ dependencies = [
  "tempfile",
  "ureq",
  "windows-sys 0.61.2",
- "winit",
 ]
 
 [[package]]
@@ -5516,6 +5513,8 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "ahash",
  "android-activity",

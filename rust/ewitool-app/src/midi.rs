@@ -237,9 +237,7 @@ impl Midi {
 }
 
 /// Dev aid: `EWITOOL_LOG=midi` prints every SysEx message sent and
-/// received to stderr, with the time since start (on iOS: launch with
-/// `xcrun devicectl device process launch --console --environment-variables
-/// '{"EWITOOL_LOG":"midi"}' …`).
+/// received to stderr, with the time since start.
 fn log_msg(dir: &str, bytes: &[u8], err: Option<&String>) {
     use std::sync::OnceLock;
     static ON: OnceLock<Option<Instant>> = OnceLock::new();

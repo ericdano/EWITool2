@@ -7,19 +7,12 @@ license.workspace = true
 [dependencies]
 cpal = "0.18"
 directories = "6.0.0"
-# Defaults are added per platform below: iOS has no Wayland/X11, and the
-# clipboard crate (arboard) pulls in Wayland code that doesn't build there.
-eframe = { version = "0.37.0", default-features = false, features = [
-    "accesskit",
-    "default_fonts",
-    "links",
-    "system_fonts",
-    "wgpu",
-] }
+eframe = "0.37.0"
 ewitool-core = { path = "../ewitool-core" }
 ewitool-synth = { path = "../ewitool-synth" }
 fastrand = "2.5.0"
 midir = "0.11.1"
+rfd = "0.18.0"
 
 [[bin]]
 name = "ewitool2"
@@ -29,19 +22,6 @@ path = "src/main.rs"
 egui_kittest = { version = "0.37", features = ["wgpu", "snapshot", "eframe"] }
 fastrand = "2.5.0"
 tempfile = "3.27.0"
-
-[target.'cfg(not(target_os = "ios"))'.dependencies]
-eframe = { version = "0.37.0", features = ["clipboard", "wayland", "x11"] }
-rfd = "0.18.0"
-# eframe's default turns on winit's defaults (Wayland decorations etc.);
-# keep that off iOS, where it can't be set through eframe.
-winit = "0.30.13"
-
-[target.'cfg(target_os = "ios")'.dependencies]
-log = "0.4"
-# Bluetooth MIDI pairing screen (bluetooth.rs).
-objc2 = "0.6.5"
-block2 = "0.6.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = "0.21.2"
