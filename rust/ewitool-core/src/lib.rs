@@ -10,9 +10,11 @@ pub mod outgoing;
 pub mod patch;
 pub mod patch_set;
 pub mod scratchpad;
+pub mod setlist;
 pub mod sysex;
 
 pub use bank::Bank;
 pub use error::Error;
 pub use patch::{Mode, Patch, NAME_LEN, NUM_PATCHES, PATCH_LEN};
 pub use scratchpad::ScratchPad;
+pub use setlist::Setlists;

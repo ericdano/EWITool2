@@ -55,6 +55,49 @@ fn output_ports(output: &MidiOutput) -> Vec<(String, MidiOutputPort)> {
     unique_labels(names).into_iter().zip(ports).collect()
 }
 
+/// For a Bluetooth MIDI port chosen on one side (In or Out), the same
+/// device's port on the other side: macOS names both "<device> Bluetooth",
+/// Windows "<device> (Bluetooth MIDI IN)" / "… OUT)". `None` for other ports,
+/// whose In and Out often belong to different devices.
+pub fn bluetooth_partner(name: &str, others: &[String]) -> Option<usize> {
+    if !name.to_ascii_lowercase().contains("bluetooth") {
+        return None;
+    }
+    let swapped = if name.contains("MIDI IN") {
+        name.replace("MIDI IN", "MIDI OUT")
+    } else {
+        name.replace("MIDI OUT", "MIDI IN")
+    };
+    others
+        .iter()
+        .position(|o| *o == name)
+        .or_else(|| others.iter().position(|o| *o == swapped))
+}
+
+/// Which ports to choose after listing them again: the one new In and one
+/// new Out port if exactly one of each appeared (a Bluetooth MIDI adapter
+/// just connected), otherwise the ones chosen before (`keep_*`).
+pub fn pick_ports(
+    old_ins: &[String],
+    old_outs: &[String],
+    ins: &[String],
+    outs: &[String],
+    keep_in: Option<String>,
+    keep_out: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let added = |now: &[String], before: &[String]| {
+        let mut fresh = now.iter().filter(|p| !before.contains(p));
+        match (fresh.next(), fresh.next()) {
+            (Some(p), None) => Some(p.clone()),
+            _ => None,
+        }
+    };
+    match (added(ins, old_ins), added(outs, old_outs)) {
+        (Some(i), Some(o)) => (Some(i), Some(o)),
+        _ => (keep_in, keep_out),
+    }
+}
+
 /// Labels of the MIDI input and output ports currently available.
 pub fn list_ports() -> Result<(Vec<String>, Vec<String>), String> {
     let input = MidiInput::new(CLIENT).map_err(|e| e.to_string())?;
@@ -62,6 +105,45 @@ pub fn list_ports() -> Result<(Vec<String>, Vec<String>), String> {
     let ins = input_ports(&input).into_iter().map(|(l, _)| l).collect();
     let outs = output_ports(&output).into_iter().map(|(l, _)| l).collect();
     Ok((ins, outs))
+}
+
+/// How often [`PortWatch`] looks at the port list.
+pub const WATCH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Notices when the EWI's ports disappear and come back. Sending to a port
+/// that has gone away doesn't fail on macOS, so without this a dropped
+/// Bluetooth link (the MD1 loses power with the EWI) or a pulled cable
+/// would go unnoticed. One MIDI client is kept for listing rather than
+/// making a new one every check.
+pub struct PortWatch {
+    input: MidiInput,
+    output: MidiOutput,
+    next: Instant,
+}
+
+impl PortWatch {
+    pub fn new() -> Option<Self> {
+        Some(Self {
+            input: MidiInput::new(CLIENT).ok()?,
+            output: MidiOutput::new(CLIENT).ok()?,
+            next: Instant::now() + WATCH_INTERVAL,
+        })
+    }
+
+    /// Every [`WATCH_INTERVAL`]: whether both labelled ports exist.
+    /// `None` between checks.
+    pub fn check(&mut self, in_label: &str, out_label: &str) -> Option<bool> {
+        let now = Instant::now();
+        if now < self.next {
+            return None;
+        }
+        self.next = now + WATCH_INTERVAL;
+        let has_in = input_ports(&self.input).iter().any(|(l, _)| l == in_label);
+        let has_out = output_ports(&self.output)
+            .iter()
+            .any(|(l, _)| l == out_label);
+        Some(has_in && has_out)
+    }
 }
 
 /// Open MIDI connections. Either side may be missing.
@@ -296,7 +378,57 @@ pub fn fetch_to_file(port: &str, file: &std::path::Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::unique_labels;
+    use super::{bluetooth_partner, pick_ports, unique_labels};
+
+    fn s(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn bluetooth_in_and_out_go_together() {
+        let outs = s(&[
+            "Proteus 1",
+            "Xvive MD1 Bluetooth",
+            "AE-20 (Bluetooth MIDI OUT)",
+        ]);
+        assert_eq!(bluetooth_partner("Xvive MD1 Bluetooth", &outs), Some(1));
+        assert_eq!(
+            bluetooth_partner("AE-20 (Bluetooth MIDI IN)", &outs),
+            Some(2)
+        );
+        let ins = s(&["AE-20 (Bluetooth MIDI IN)"]);
+        assert_eq!(
+            bluetooth_partner("AE-20 (Bluetooth MIDI OUT)", &ins),
+            Some(0)
+        );
+        // Not Bluetooth, or no partner: nothing chosen for the other side.
+        assert_eq!(bluetooth_partner("Proteus 1", &outs), None);
+        assert_eq!(bluetooth_partner("Other Bluetooth", &outs), None);
+    }
+
+    #[test]
+    fn a_new_bluetooth_adapter_is_chosen() {
+        let before = s(&["IAC Driver Bus 1"]);
+        let after = s(&["IAC Driver Bus 1", "MD1"]);
+        let keep = || (Some("IAC Driver Bus 1".to_string()), None);
+        let (ki, ko) = keep();
+        assert_eq!(
+            pick_ports(&before, &before, &after, &after, ki, ko),
+            (Some("MD1".into()), Some("MD1".into()))
+        );
+        // Nothing new: the choices stay.
+        let (ki, ko) = keep();
+        assert_eq!(pick_ports(&after, &after, &after, &after, ki, ko), keep());
+        // A new In only, or two new ones: can't tell, so the choices stay.
+        let (ki, ko) = keep();
+        assert_eq!(
+            pick_ports(&before, &before, &after, &before, ki, ko),
+            keep()
+        );
+        let two = s(&["IAC Driver Bus 1", "MD1", "MD1 #2"]);
+        let (ki, ko) = keep();
+        assert_eq!(pick_ports(&before, &before, &two, &two, ki, ko), keep());
+    }
 
     #[test]
     fn duplicate_port_names_get_numbered() {

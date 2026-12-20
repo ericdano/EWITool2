@@ -25,6 +25,8 @@ tempfile = "3.27.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = "0.21.2"
+# Bluetooth MIDI pairing window (bluetooth.rs).
+objc2 = "0.6.5"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = [

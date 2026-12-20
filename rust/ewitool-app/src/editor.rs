@@ -7,7 +7,10 @@
 
 use std::ops::RangeInclusive;
 
-use eframe::egui::{self, ComboBox, RichText, Slider, SliderClamping, Ui};
+use eframe::egui::{
+    self, emath::Rot2, vec2, ComboBox, Key, Pos2, RichText, Sense, Shape, Slider, SliderClamping,
+    Stroke, Ui,
+};
 use ewitool_core::patch::{Filter, Osc};
 use ewitool_core::Patch;
 
@@ -48,8 +51,12 @@ impl Ctl<'_> {
         self.out.push(LiveControl { nrpn, index, value });
     }
 
-    /// Horizontal slider with "Label value" above it.
-    fn slider(
+    /// A rotary knob with its label and value underneath, like Aerophone
+    /// Editor's. Drag up/down or scroll to change it (Shift for fine), or
+    /// use the arrow keys when it has focus. As with sliders, a value outside
+    /// `range` (patches from the EWI can hold those) is only clamped when the
+    /// user changes it.
+    fn knob(
         &mut self,
         ui: &mut Ui,
         label: &str,
@@ -58,24 +65,16 @@ impl Ctl<'_> {
         nrpn: u8,
         index: u8,
     ) {
+        let s = self.scale;
         ui.vertical(|ui| {
-            let name = ui.label(RichText::new(format!("{label} {v}")).small()).id;
-            // A slider's handle is sized from the control height; keep
-            // handles a little smaller than buttons for a lighter look.
-            ui.spacing_mut().interact_size.y *= SLIDER_HANDLE;
-            // Only clamp values the user moves: patches from the EWI can hold
-            // values outside the editor's ranges and must not change just
-            // by being displayed.
-            let r = ui
-                .add(
-                    Slider::new(v, range)
-                        .show_value(false)
-                        .clamping(SliderClamping::Edits),
-                )
-                .labelled_by(name);
-            if r.changed() {
-                self.emit(nrpn, index, *v);
-            }
+            ui.set_width(KNOB_CELL * s);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.y = s;
+                if let Some(n) = dial(ui, KNOB_SIZE * s, *v, range, label) {
+                    *v = n;
+                    self.emit(nrpn, index, n);
+                }
+            });
         });
     }
 
@@ -84,10 +83,11 @@ impl Ctl<'_> {
         // A fixed-width column; a centred layout would otherwise take the
         // full available width.
         ui.vertical(|ui| {
-            ui.set_width(36.0 * self.scale);
+            ui.set_width(32.0 * self.scale);
             ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                 let name = ui.label(RichText::new(format!("{label}\n{v}")).small()).id;
                 ui.spacing_mut().interact_size.y *= SLIDER_HANDLE;
+                ui.spacing_mut().slider_width = FADER_LEN * self.scale;
                 let r = ui
                     .add(
                         Slider::new(v, FULL)
@@ -121,11 +121,17 @@ impl Ctl<'_> {
             .filter(|&i| i < options.len());
         let text = current.map_or_else(|| format!("? ({v})"), |i| options[i].clone());
         let mut picked = current;
+        // Short options (octave, semitone, bend range) get a narrow box.
+        let width = if options.iter().all(|o| o.len() <= 3) {
+            56.0
+        } else {
+            80.0
+        };
         ui.vertical(|ui| {
             let name = ui.label(RichText::new(label).small()).id;
             ComboBox::from_id_salt(label)
                 .selected_text(text)
-                .width(80.0 * self.scale)
+                .width(width * self.scale)
                 .show_ui(ui, |ui| {
                     for (i, o) in options.iter().enumerate() {
                         ui.selectable_value(&mut picked, Some(i), o);
@@ -150,6 +156,109 @@ impl Ctl<'_> {
     }
 }
 
+/// Knob diameter and the width of its column (label included), at 100%.
+const KNOB_SIZE: f32 = 38.0;
+const KNOB_CELL: f32 = 47.0;
+/// Fader length at 100%: as tall as a section heading plus two rows of
+/// knobs, so faders line up with the knob columns beside them.
+const FADER_LEN: f32 = 124.0;
+/// Pixels of drag for a knob's full range.
+const KNOB_DRAG: f32 = 160.0;
+
+/// Draw and handle a knob of `size` points for `v` in `range`, labelled
+/// underneath. Returns the new value when the user changed it.
+fn dial(ui: &mut Ui, size: f32, v: u8, range: RangeInclusive<u8>, label: &str) -> Option<u8> {
+    let pal = crate::theme::palette(ui);
+    let (min, max) = (f32::from(*range.start()), f32::from(*range.end()));
+    let span = (max - min).max(1.0);
+    let (rect, r) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
+    let mut new: Option<f32> = None;
+    // Fractional position while dragging, so slow drags still move.
+    let acc_id = r.id.with("acc");
+    if r.drag_started() {
+        ui.data_mut(|d| d.insert_temp(acc_id, f32::from(v).clamp(min, max)));
+    }
+    if r.dragged() {
+        let fine = if ui.input(|i| i.modifiers.shift) {
+            0.2
+        } else {
+            1.0
+        };
+        let delta = -r.drag_delta().y * span / KNOB_DRAG * fine;
+        let acc = ui.data_mut(|d| {
+            let a = d.get_temp_mut_or(acc_id, f32::from(v));
+            *a = (*a + delta).clamp(min, max);
+            *a
+        });
+        new = Some(acc);
+    }
+    if r.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.5 {
+            new = Some(f32::from(v) + scroll.signum());
+        }
+    }
+    if r.has_focus() {
+        let step = ui.input(|i| {
+            let up = i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowRight);
+            let down = i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowLeft);
+            f32::from(i8::from(up) - i8::from(down))
+        });
+        if step != 0.0 {
+            new = Some(f32::from(v) + step);
+        }
+    }
+    let new = new
+        .map(|n| n.round().clamp(min, max) as u8)
+        .filter(|&n| n != v);
+    let shown = new.unwrap_or(v);
+    let r = r.on_hover_text(format!(
+        "{label}: {shown}  (drag or scroll; Shift for fine)"
+    ));
+    r.widget_info(|| egui::WidgetInfo::slider(true, f64::from(shown), label));
+
+    // Track arc, value arc, pointer.
+    let c = rect.center();
+    let thick = (size / 9.0).max(2.0);
+    let rad = size / 2.0 - thick * 0.75;
+    let a0 = std::f32::consts::PI * 0.75;
+    let sweep = std::f32::consts::PI * 1.5;
+    let f = ((f32::from(shown) - min) / span).clamp(0.0, 1.0);
+    let arc = |to: f32| -> Vec<Pos2> {
+        (0..=40)
+            .map(|i| {
+                let a = a0 + sweep * to * i as f32 / 40.0;
+                c + vec2(a.cos(), a.sin()) * rad
+            })
+            .collect()
+    };
+    let painter = ui.painter();
+    painter.add(Shape::line(arc(1.0), Stroke::new(thick, pal.control)));
+    painter.circle_filled(c, rad - thick * 1.5, pal.hover);
+    let col = if r.hovered() || r.dragged() || r.has_focus() {
+        pal.accent
+    } else {
+        pal.accent.gamma_multiply(0.85)
+    };
+    if f > 0.0 {
+        painter.add(Shape::line(arc(f), Stroke::new(thick, col)));
+    }
+    let a = a0 + sweep * f;
+    painter.line_segment(
+        [
+            c + Rot2::from_angle(a) * vec2(rad - thick * 3.0, 0.0),
+            c + Rot2::from_angle(a) * vec2(rad - thick * 1.25, 0.0),
+        ],
+        Stroke::new((size / 17.0).max(1.0), pal.text),
+    );
+    // Never wrap: a label that wraps at one zoom and not another would
+    // keep changing the panel sizes the flow layout relies on.
+    let text = |t: RichText| egui::Label::new(t).wrap_mode(egui::TextWrapMode::Extend);
+    ui.add(text(RichText::new(label).small().color(pal.text_weak)));
+    ui.add(text(RichText::new(shown.to_string()).small()));
+    new
+}
+
 fn opts(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
@@ -167,16 +276,52 @@ fn signed(range: RangeInclusive<i32>) -> Vec<String> {
         .collect()
 }
 
+/// Tallest panel body this frame and last frame, at 100% (see [`panel_with`]).
+fn body_max_id() -> egui::Id {
+    egui::Id::unique("editor_body_max")
+}
+fn body_target_id() -> egui::Id {
+    egui::Id::unique("editor_body_target")
+}
+
 /// A parameter group: a card with a title.
 fn panel(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui)) {
+    let mut add = Some(add);
+    panel_with(ui, title, |ui, header| {
+        if !header {
+            if let Some(add) = add.take() {
+                add(ui);
+            }
+        }
+    });
+}
+
+/// A card with a title. `add(ui, true)` draws extras at the right of the
+/// title row (an on/off switch), `add(ui, false)` the body.
+///
+/// Every body is stretched to the height of the tallest one (from the
+/// previous frame), so panels sharing a row line up like a hardware panel.
+/// The heights are measured without the stretch, so this settles at once.
+fn panel_with(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui, bool)) {
     // The editor's current zoom, recovered from the slider length it set.
     let scale = ui.spacing().slider_width / SLIDER_WIDTH;
     let title_size = ui.style().text_styles[&egui::TextStyle::Body].size * 1.15;
+    let target: f32 = ui.data(|d| d.get_temp(body_target_id())).unwrap_or(0.0);
     ui.push_id(title, |ui| {
         crate::theme::card(ui, scale).show(ui, |ui| {
             ui.vertical(|ui| {
-                ui.label(crate::theme::title(title, title_size));
-                add(ui);
+                ui.horizontal(|ui| {
+                    ui.label(crate::theme::title(title, title_size));
+                    add(ui, true);
+                });
+                ui.vertical(|ui| {
+                    ui.set_min_height(target * scale);
+                    let h = ui.vertical(|ui| add(ui, false)).response.rect.height();
+                    ui.data_mut(|d| {
+                        let max = d.get_temp_mut_or(body_max_id(), 0.0_f32);
+                        *max = max.max(h / scale);
+                    });
+                });
             });
         });
     });
@@ -190,35 +335,55 @@ fn column(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+/// Knobs side by side.
+fn row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.horizontal_top(add);
+}
+
 fn osc_panel(ctl: &mut Ctl, ui: &mut Ui, title: &str, o: &mut Osc, n: u8, xfade: Option<&mut u8>) {
-    panel(ui, title, |ui| {
-        if let Some(x) = xfade {
-            ctl.check(ui, "Cross-fade", x, NRPN_MISC, 6);
+    let mut xfade = xfade;
+    panel_with(ui, title, |ui, header| {
+        if header {
+            if let Some(x) = xfade.as_deref_mut() {
+                ctl.check(ui, "Cross-fade", x, NRPN_MISC, 6);
+            }
+            return;
         }
         ui.horizontal_top(|ui| {
             column(ui, "Pitch", |ui| {
-                ctl.choice(ui, "Octave", &mut o.octave, &signed(-2..=2), 62, n, 0);
-                ctl.slider(ui, "Fine", &mut o.fine, 14..=114, n, 2);
-                ctl.choice(ui, "Semitone", &mut o.semitone, &signed(-12..=12), 52, n, 1);
-                ctl.slider(ui, "Beat", &mut o.beat, FULL, n, 3);
+                row(ui, |ui| {
+                    ctl.choice(ui, "Octave", &mut o.octave, &signed(-2..=2), 62, n, 0);
+                    let semis = signed(-12..=12);
+                    ctl.choice(ui, "Semitone", &mut o.semitone, &semis, 52, n, 1);
+                });
+                row(ui, |ui| {
+                    ctl.knob(ui, "Fine", &mut o.fine, 14..=114, n, 2);
+                    ctl.knob(ui, "Beat", &mut o.beat, FULL, n, 3);
+                });
             });
             ctl.vslider(ui, "Saw", &mut o.sawtooth, n, 5);
             ctl.vslider(ui, "Tri", &mut o.triangle, n, 6);
             ctl.vslider(ui, "Sqr", &mut o.square, n, 7);
             column(ui, "PWM", |ui| {
-                ctl.slider(ui, "Width", &mut o.pulse_width, FULL, n, 8);
-                ctl.slider(ui, "Freq", &mut o.pwm_freq, FULL, n, 9);
-                ctl.slider(ui, "Depth", &mut o.pwm_depth, FULL, n, 10);
+                row(ui, |ui| {
+                    ctl.knob(ui, "Width", &mut o.pulse_width, FULL, n, 8);
+                    ctl.knob(ui, "Freq", &mut o.pwm_freq, FULL, n, 9);
+                });
+                ctl.knob(ui, "Depth", &mut o.pwm_depth, FULL, n, 10);
             });
             column(ui, "Sweep", |ui| {
-                ctl.slider(ui, "Time", &mut o.sweep_time, FULL, n, 12);
-                ctl.slider(ui, "Depth", &mut o.sweep_depth, FULL, n, 11);
+                ctl.knob(ui, "Time", &mut o.sweep_time, FULL, n, 12);
+                ctl.knob(ui, "Depth", &mut o.sweep_depth, FULL, n, 11);
             });
             column(ui, "Breath", |ui| {
-                ctl.slider(ui, "Attain", &mut o.breath_attain, FULL, n, 14);
-                ctl.slider(ui, "Thresh", &mut o.breath_threshold, FULL, n, 16);
-                ctl.slider(ui, "Curve", &mut o.breath_curve, FULL, n, 15);
-                ctl.slider(ui, "Depth", &mut o.breath_depth, FULL, n, 13);
+                row(ui, |ui| {
+                    ctl.knob(ui, "Attain", &mut o.breath_attain, FULL, n, 14);
+                    ctl.knob(ui, "Thresh", &mut o.breath_threshold, FULL, n, 16);
+                });
+                row(ui, |ui| {
+                    ctl.knob(ui, "Curve", &mut o.breath_curve, FULL, n, 15);
+                    ctl.knob(ui, "Depth", &mut o.breath_depth, FULL, n, 13);
+                });
             });
             ctl.vslider(ui, "Vol", &mut o.level, n, 17);
         });
@@ -238,33 +403,37 @@ fn filter_panel(
     panel(ui, title, |ui| {
         ui.horizontal_top(|ui| {
             column(ui, "", |ui| {
+                let types = opts(&["Low Pass", "High Pass", "Band Pass", "Notch", "Off"]);
+                ctl.choice(ui, "Type", &mut f.mode, &types, 0, n, 0);
                 if let Some((v, index)) = link {
                     let routes = opts(&["1-only", "Linked", "Both"]);
                     ctl.choice(ui, "Routing", v, &routes, 0, NRPN_MISC, index);
                 }
-                let types = opts(&["Low Pass", "High Pass", "Band Pass", "Notch", "Off"]);
-                ctl.choice(ui, "Type", &mut f.mode, &types, 0, n, 0);
-                ctl.slider(ui, "Key Follow", &mut f.key_follow, 52..=88, n, 3);
             });
-            column(ui, "", |ui| {
-                ctl.slider(ui, "Q", &mut f.q, 5..=127, n, 2);
-                ctl.slider(ui, "Cutoff Freq", &mut f.freq, 36..=124, n, 1);
+            column(ui, "Filter", |ui| {
+                row(ui, |ui| {
+                    ctl.knob(ui, "Cutoff", &mut f.freq, 36..=124, n, 1);
+                    ctl.knob(ui, "Q", &mut f.q, 5..=127, n, 2);
+                });
+                ctl.knob(ui, "Key Follow", &mut f.key_follow, 52..=88, n, 3);
             });
             column(ui, "Breath", |ui| {
-                ctl.slider(ui, "Mod", &mut f.breath_mod, FULL, n, 4);
-                ctl.slider(ui, "Curve", &mut f.breath_curve, FULL, n, 11);
+                ctl.knob(ui, "Mod", &mut f.breath_mod, FULL, n, 4);
+                ctl.knob(ui, "Curve", &mut f.breath_curve, FULL, n, 11);
             });
             column(ui, "LFO", |ui| {
-                ctl.slider(ui, "Freq", &mut f.lfo_freq, FULL, n, 5);
-                ctl.slider(ui, "Depth", &mut f.lfo_depth, FULL, n, 6);
-            });
-            column(ui, "LFO", |ui| {
-                ctl.slider(ui, "Breath", &mut f.lfo_breath, FULL, n, 7);
-                ctl.slider(ui, "Threshold", &mut f.lfo_threshold, FULL, n, 8);
+                row(ui, |ui| {
+                    ctl.knob(ui, "Freq", &mut f.lfo_freq, FULL, n, 5);
+                    ctl.knob(ui, "Depth", &mut f.lfo_depth, FULL, n, 6);
+                });
+                row(ui, |ui| {
+                    ctl.knob(ui, "Breath", &mut f.lfo_breath, FULL, n, 7);
+                    ctl.knob(ui, "Threshold", &mut f.lfo_threshold, FULL, n, 8);
+                });
             });
             column(ui, "Sweep", |ui| {
-                ctl.slider(ui, "Time", &mut f.sweep_time, FULL, n, 10);
-                ctl.slider(ui, "Depth", &mut f.sweep_depth, FULL, n, 9);
+                ctl.knob(ui, "Time", &mut f.sweep_time, FULL, n, 10);
+                ctl.knob(ui, "Depth", &mut f.sweep_depth, FULL, n, 9);
             });
         });
     });
@@ -277,6 +446,8 @@ const SLIDER_WIDTH: f32 = 76.0;
 /// Never shrink below this, even in a very narrow window (it scrolls
 /// sideways instead).
 const MIN_SCALE: f32 = 0.6;
+/// Size changes (in points at 100%) small enough to ignore; see `Flow::place`.
+const SIZE_SLACK: f32 = 3.0;
 /// Space between panels at 100% size.
 const GAP: f32 = 8.0;
 
@@ -349,7 +520,11 @@ impl Flow {
         let size = ui.scope_builder(builder, add).response.rect.size();
 
         let natural = size / self.scale;
-        if known.is_none_or(|k| (k - natural).length() > 1.0) {
+        // A point or two of each panel (borders, rounding) doesn't scale, so
+        // its size at 100% wobbles slightly with the zoom; ignore that, or
+        // the layout would never settle.
+        // Only widths decide placement (rows take their real height).
+        if known.is_none_or(|k| (k.x - natural.x).abs() > SIZE_SLACK) {
             ui.data_mut(|d| d.insert_temp(size_id, natural));
             self.changed = true;
         }
@@ -373,6 +548,8 @@ pub fn patch_editor(ui: &mut Ui, p: &mut Patch, out: &mut Vec<LiveControl>, size
     let scale = widest.map_or(size, |w| size.min(width / w)).max(MIN_SCALE);
     scale_style(ui, scale);
 
+    ui.data_mut(|d| d.insert_temp(body_max_id(), 0.0_f32));
+
     let mut ctl = Ctl { out, scale };
     let ctl = &mut ctl;
 
@@ -388,14 +565,30 @@ pub fn patch_editor(ui: &mut Ui, p: &mut Patch, out: &mut Vec<LiveControl>, size
             let xfade = Some(&mut p.misc.osc2_xfade);
             osc_panel(ctl, ui, "Oscillator 2", &mut p.osc2, NRPN_OSC2, xfade);
         });
-        f.place(ui, "formant_key", |ui| {
-            panel(ui, "Formant Filter", |ui| {
-                let o = opts(&["Off", "Woodwind", "Strings"]);
-                ctl.choice(ui, "Type", &mut p.misc.formant_filter, &o, 0, NRPN_MISC, 5);
-            });
-            panel(ui, "Key Trigger", |ui| {
-                let o = opts(&["Single", "Multi"]);
-                ctl.choice(ui, "Mode", &mut p.misc.key_trigger, &o, 0, NRPN_MISC, 7);
+        f.place(ui, "voice", |ui| {
+            panel(ui, "Voice", |ui| {
+                let m = &mut p.misc;
+                ui.horizontal_top(|ui| {
+                    column(ui, "", |ui| {
+                        let o = opts(&["Off", "Woodwind", "Strings"]);
+                        ctl.choice(
+                            ui,
+                            "Formant Filter",
+                            &mut m.formant_filter,
+                            &o,
+                            0,
+                            NRPN_MISC,
+                            5,
+                        );
+                        let o = opts(&["Single", "Multi"]);
+                        ctl.choice(ui, "Key Trigger", &mut m.key_trigger, &o, 0, NRPN_MISC, 7);
+                    });
+                    column(ui, "Pitch Bend", |ui| {
+                        let ranges: Vec<String> = (0..=12).map(|n| n.to_string()).collect();
+                        ctl.choice(ui, "Range", &mut m.bend_range, &ranges, 0, NRPN_MISC, 0);
+                        ctl.check(ui, "Step Mode", &mut m.bend_step_mode, NRPN_MISC, 1);
+                    });
+                });
             });
         });
         f.place(ui, "osc_filter1", |ui| {
@@ -411,8 +604,8 @@ pub fn patch_editor(ui: &mut Ui, p: &mut Patch, out: &mut Vec<LiveControl>, size
             panel(ui, "Noise", |ui| {
                 ui.horizontal_top(|ui| {
                     column(ui, "", |ui| {
-                        ctl.slider(ui, "Time", &mut p.noise.time, FULL, NRPN_NOISE, 0);
-                        ctl.slider(ui, "Breath", &mut p.noise.breath, FULL, NRPN_NOISE, 1);
+                        ctl.knob(ui, "Time", &mut p.noise.time, FULL, NRPN_NOISE, 0);
+                        ctl.knob(ui, "Breath", &mut p.noise.breath, FULL, NRPN_NOISE, 1);
                     });
                     ctl.vslider(ui, "Vol", &mut p.noise.level, NRPN_NOISE, 2);
                 });
@@ -442,29 +635,32 @@ pub fn patch_editor(ui: &mut Ui, p: &mut Patch, out: &mut Vec<LiveControl>, size
             );
         });
         f.place(ui, "chorus", |ui| {
-            panel(ui, "Chorus", |ui| {
+            panel_with(ui, "Chorus", |ui, header| {
                 let n = NRPN_CHORUS;
-                ctl.check(ui, "Enable", &mut p.misc.chorus_switch, NRPN_MISC, 9);
+                if header {
+                    ctl.check(ui, "Enable", &mut p.misc.chorus_switch, NRPN_MISC, 9);
+                    return;
+                }
                 let c = &mut p.chorus;
                 ui.horizontal_top(|ui| {
                     column(ui, "", |ui| {
-                        ctl.slider(ui, "Delay 1", &mut c.delay1, FULL, n, 0);
-                        ctl.slider(ui, "Delay 2", &mut c.delay2, FULL, n, 3);
+                        ctl.knob(ui, "Delay 1", &mut c.delay1, FULL, n, 0);
+                        ctl.knob(ui, "Delay 2", &mut c.delay2, FULL, n, 3);
                     });
                     column(ui, "", |ui| {
-                        ctl.slider(ui, "Vib 1", &mut c.mod_lev1, FULL, n, 1);
-                        ctl.slider(ui, "Vib 2", &mut c.mod_lev2, FULL, n, 4);
+                        ctl.knob(ui, "Vib 1", &mut c.mod_lev1, FULL, n, 1);
+                        ctl.knob(ui, "Vib 2", &mut c.mod_lev2, FULL, n, 4);
                     });
                     column(ui, "", |ui| {
-                        ctl.slider(ui, "Wet 1", &mut c.wet_lev1, FULL, n, 2);
-                        ctl.slider(ui, "Wet 2", &mut c.wet_lev2, FULL, n, 5);
+                        ctl.knob(ui, "Wet 1", &mut c.wet_lev1, FULL, n, 2);
+                        ctl.knob(ui, "Wet 2", &mut c.wet_lev2, FULL, n, 5);
                     });
                     ctl.vslider(ui, "Dry", &mut c.dry_level, n, 8);
                     column(ui, "", |ui| {
                         // Java sent index 62 here, almost certainly a typo for
                         // 6 (feedback's position in the section).
-                        ctl.slider(ui, "Feedback", &mut c.feedback, FULL, n, 6);
-                        ctl.slider(ui, "LFO Freq", &mut c.lfo_freq, FULL, n, 7);
+                        ctl.knob(ui, "Feedback", &mut c.feedback, FULL, n, 6);
+                        ctl.knob(ui, "LFO Freq", &mut c.lfo_freq, FULL, n, 7);
                     });
                 });
             });
@@ -474,12 +670,12 @@ pub fn patch_editor(ui: &mut Ui, p: &mut Patch, out: &mut Vec<LiveControl>, size
                 let (d, n) = (&mut p.delay, NRPN_DELAY);
                 ui.horizontal_top(|ui| {
                     column(ui, "", |ui| {
-                        ctl.slider(ui, "Time", &mut d.time, FULL, n, 0);
-                        ctl.slider(ui, "Damping", &mut d.damp, FULL, n, 2);
+                        ctl.knob(ui, "Time", &mut d.time, FULL, n, 0);
+                        ctl.knob(ui, "Damping", &mut d.damp, FULL, n, 2);
                     });
                     column(ui, "", |ui| {
-                        ctl.slider(ui, "Feedback", &mut d.feedback, FULL, n, 1);
-                        ctl.slider(ui, "Dry", &mut d.dry, FULL, n, 4);
+                        ctl.knob(ui, "Feedback", &mut d.feedback, FULL, n, 1);
+                        ctl.knob(ui, "Dry", &mut d.dry, FULL, n, 4);
                     });
                     ctl.vslider(ui, "Vol", &mut d.level, n, 3);
                 });
@@ -490,57 +686,55 @@ pub fn patch_editor(ui: &mut Ui, p: &mut Patch, out: &mut Vec<LiveControl>, size
                 let (r, n) = (&mut p.reverb, NRPN_REVERB);
                 ui.horizontal_top(|ui| {
                     column(ui, "", |ui| {
-                        ctl.slider(ui, "Time", &mut r.time, 10..=50, n, 3);
-                        ctl.slider(ui, "Damping", &mut r.damp, 54..=74, n, 4);
+                        ctl.knob(ui, "Time", &mut r.time, 10..=50, n, 3);
+                        ctl.knob(ui, "Damping", &mut r.damp, 54..=74, n, 4);
                     });
                     column(ui, "", |ui| {
-                        ctl.slider(ui, "Density", &mut r.density, FULL, n, 2);
-                        ctl.slider(ui, "Dry", &mut r.dry, FULL, n, 0);
+                        ctl.knob(ui, "Density", &mut r.density, FULL, n, 2);
+                        ctl.knob(ui, "Dry", &mut r.dry, FULL, n, 0);
                     });
                     ctl.vslider(ui, "Vol", &mut r.level, n, 1);
                 });
             });
         });
-        f.place(ui, "bite", |ui| {
-            panel(ui, "Bite", |ui| {
-                ctl.slider(ui, "Vibrato", &mut p.misc.bite_vibrato, FULL, NRPN_MISC, 2);
-                ctl.slider(ui, "Tremolo", &mut p.amp.bite_tremolo, FULL, NRPN_AMP, 0);
-            });
-        });
-        f.place(ui, "pitch_bend", |ui| {
-            panel(ui, "Pitch Bend", |ui| {
-                ctl.check(ui, "Step Mode", &mut p.misc.bend_step_mode, NRPN_MISC, 1);
-                let ranges: Vec<String> = (0..=12).map(|n| n.to_string()).collect();
-                ctl.choice(
-                    ui,
-                    "Range",
-                    &mut p.misc.bend_range,
-                    &ranges,
-                    0,
-                    NRPN_MISC,
-                    0,
-                );
-            });
-        });
         f.place(ui, "anti_alias", |ui| {
-            panel(ui, "Anti-Alias", |ui| {
-                let (a, n) = (&mut p.anti_alias, NRPN_ANTI_ALIAS);
-                ctl.check(ui, "Enable", &mut a.switch, n, 0);
-                ctl.slider(ui, "Cutoff Freq", &mut a.cutoff, FULL, n, 1);
-                ctl.slider(ui, "Key Follow", &mut a.key_follow, FULL, n, 2);
+            let (a, n) = (&mut p.anti_alias, NRPN_ANTI_ALIAS);
+            panel_with(ui, "Anti-Alias", |ui, header| {
+                if header {
+                    ctl.check(ui, "Enable", &mut a.switch, n, 0);
+                    return;
+                }
+                column(ui, "", |ui| {
+                    ctl.knob(ui, "Cutoff Freq", &mut a.cutoff, FULL, n, 1);
+                    ctl.knob(ui, "Key Follow", &mut a.key_follow, FULL, n, 2);
+                });
             });
         });
         f.place(ui, "levels", |ui| {
-            panel(ui, "Levels", |ui| {
-                ctl.slider(ui, "Master", &mut p.amp.level, FULL, NRPN_AMP, 1);
-                ctl.slider(ui, "Octave", &mut p.amp.octave_level, FULL, NRPN_AMP, 2);
+            panel(ui, "Bite & Levels", |ui| {
+                ui.horizontal_top(|ui| {
+                    column(ui, "Bite", |ui| {
+                        ctl.knob(ui, "Vibrato", &mut p.misc.bite_vibrato, FULL, NRPN_MISC, 2);
+                        ctl.knob(ui, "Tremolo", &mut p.amp.bite_tremolo, FULL, NRPN_AMP, 0);
+                    });
+                    column(ui, "Levels", |ui| {
+                        ctl.knob(ui, "Master", &mut p.amp.level, FULL, NRPN_AMP, 1);
+                        ctl.knob(ui, "Octave", &mut p.amp.octave_level, FULL, NRPN_AMP, 2);
+                    });
+                });
             });
         });
     });
 
     let flow = flow.expect("flow was laid out");
-    if widest.is_none_or(|w| (w - flow.widest).abs() > 1.0) {
+    if widest.is_none_or(|w| (w - flow.widest).abs() > SIZE_SLACK) {
         ui.data_mut(|d| d.insert_temp(widest_id, flow.widest));
+        ui.ctx().request_repaint();
+    }
+    let tallest: f32 = ui.data(|d| d.get_temp(body_max_id())).unwrap_or(0.0);
+    let target: Option<f32> = ui.data(|d| d.get_temp(body_target_id()));
+    if target.is_none_or(|t| (t - tallest).abs() > SIZE_SLACK) {
+        ui.data_mut(|d| d.insert_temp(body_target_id(), tallest));
         ui.ctx().request_repaint();
     }
     if flow.changed {

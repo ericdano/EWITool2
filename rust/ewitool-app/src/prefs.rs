@@ -11,6 +11,13 @@ use crate::theme::{Look, MAX_CORNERS};
 
 /// Text size choices offered in Preferences, in percent.
 pub const TEXT_SIZES: [u32; 4] = [90, 100, 115, 130];
+/// Setlist entry sizes: (prefs key, menu label, scale), as in Aerophone Editor.
+pub const SETLIST_SIZES: [(&str, &str, f32); 4] = [
+    ("small", "Small", 1.0),
+    ("medium", "Medium", 1.25),
+    ("large", "Large", 1.6),
+    ("xlarge", "Extra Large", 2.0),
+];
 
 #[derive(Debug, Default)]
 pub struct Prefs {
@@ -24,6 +31,11 @@ pub struct Prefs {
     /// Look for a new version once a day (on for the real app; off in
     /// `in_memory` prefs, so tests never ask GitHub).
     check_updates: bool,
+    /// The setlist panel is showing, and which setlist it shows.
+    show_setlist: bool,
+    setlist: Option<String>,
+    /// Size of the setlist's entries: an index into [`SETLIST_SIZES`].
+    setlist_size: usize,
     file: Option<PathBuf>,
 }
 
@@ -98,6 +110,13 @@ impl Prefs {
                 }
                 Some(("slider_fill", v)) => prefs.look.slider_fill = v != "0",
                 Some(("check_updates", v)) => prefs.check_updates = v != "0",
+                Some(("show_setlist", v)) => prefs.show_setlist = v != "0",
+                Some(("setlist", v)) => prefs.setlist = Some(v.to_string()),
+                Some(("setlist_size", v)) => {
+                    if let Some(i) = SETLIST_SIZES.iter().position(|s| s.0 == v) {
+                        prefs.setlist_size = i;
+                    }
+                }
                 _ => {}
             }
         }
@@ -137,6 +156,38 @@ impl Prefs {
     ) -> io::Result<()> {
         self.midi_in = midi_in;
         self.midi_out = midi_out;
+        self.save()
+    }
+
+    pub fn show_setlist(&self) -> bool {
+        self.show_setlist
+    }
+
+    pub fn set_show_setlist(&mut self, show: bool) -> io::Result<()> {
+        self.show_setlist = show;
+        self.save()
+    }
+
+    /// Scale of the setlist's entries (1.0 = Small).
+    pub fn setlist_scale(&self) -> f32 {
+        SETLIST_SIZES[self.setlist_size].2
+    }
+
+    pub fn setlist_size(&self) -> usize {
+        self.setlist_size
+    }
+
+    pub fn set_setlist_size(&mut self, i: usize) -> io::Result<()> {
+        self.setlist_size = i.min(SETLIST_SIZES.len() - 1);
+        self.save()
+    }
+
+    pub fn setlist(&self) -> Option<&str> {
+        self.setlist.as_deref()
+    }
+
+    pub fn set_setlist(&mut self, name: Option<String>) -> io::Result<()> {
+        self.setlist = name;
         self.save()
     }
 
@@ -206,6 +257,16 @@ impl Prefs {
         }
         if !self.check_updates {
             text.push_str("check_updates=0\n");
+        }
+        if self.show_setlist {
+            text.push_str("show_setlist=1\n");
+        }
+        if let Some(n) = &self.setlist {
+            text.push_str(&format!("setlist={n}\n"));
+        }
+        if self.setlist_size != 0 {
+            let key = SETLIST_SIZES[self.setlist_size].0;
+            text.push_str(&format!("setlist_size={key}\n"));
         }
         // Only settings changed from the defaults are written.
         let (look, default) = (self.look, Look::default());

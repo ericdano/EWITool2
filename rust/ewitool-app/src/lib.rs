@@ -3,6 +3,7 @@
 
 pub mod app;
 mod audio;
+mod bluetooth;
 pub mod editor;
 pub mod midi;
 #[cfg(target_os = "macos")]

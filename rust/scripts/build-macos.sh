@@ -72,6 +72,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>EWITool2 uses Bluetooth to connect to Bluetooth MIDI adapters such as the Xvive MD1.</string>
   <key>NSHumanReadableCopyright</key><string>Copyright 2026 S.Merrony &amp; ledhed2222. GPL-3.0-or-later.</string>
 </dict>
 </plist>

@@ -32,6 +32,7 @@ pub struct NativeMenu {
     patch_submenus: Vec<Submenu>,
     themes: Vec<(egui::ThemePreference, CheckMenuItem)>,
     sizes: Vec<(u32, CheckMenuItem)>,
+    show_setlist: CheckMenuItem,
     shown: Option<MenuState>,
 }
 
@@ -57,6 +58,7 @@ impl NativeMenu {
         let app_menu = Submenu::new(APP_NAME, true);
 
         let ports = item("Ports…", Command::Ports, None);
+        let bluetooth = item("Bluetooth MIDI…", Command::BluetoothMidi, None);
         let check_ewi = item("Check for EWI", Command::CheckEwi, None);
         let fetch_all = item("Fetch All Patches", Command::FetchAll, None);
 
@@ -84,6 +86,8 @@ impl NativeMenu {
 
         let help = item("Online Help", Command::OnlineHelp, None);
 
+        let show_setlist = CheckMenuItem::new("Show Setlist", true, false, None);
+        commands.insert(show_setlist.id().clone(), Command::ToggleSetlist);
         let mut themes = Vec::new();
         let mut sizes = Vec::new();
         let theme_menu = Submenu::new("Theme", true);
@@ -120,13 +124,13 @@ impl NativeMenu {
         let file_menu = Submenu::new("File", true);
         let _ = file_menu.append(&PredefinedMenuItem::close_window(None));
         let midi_menu = Submenu::new("MIDI", true);
-        let _ = midi_menu.append_items(&[&ports, &check_ewi]);
+        let _ = midi_menu.append_items(&[&ports, &bluetooth, &sep(), &check_ewi]);
         let ewi_menu = Submenu::new("EWI", true);
         let _ = ewi_menu.append(&fetch_all);
         let patch_menu = Submenu::new("Patch", true);
         let _ = patch_menu.append_items(&[&store, &revert, &copy, &sep(), &generate, &process]);
         let view_menu = Submenu::new("View", true);
-        let _ = view_menu.append_items(&[&theme_menu, &size_menu]);
+        let _ = view_menu.append_items(&[&show_setlist, &sep(), &theme_menu, &size_menu]);
         let window_menu = Submenu::new("Window", true);
         let _ = window_menu.append_items(&[
             &PredefinedMenuItem::minimize(None),
@@ -171,6 +175,7 @@ impl NativeMenu {
             patch_submenus: vec![generate, process],
             themes,
             sizes,
+            show_setlist,
             shown: None,
         }
     }
@@ -209,6 +214,7 @@ impl NativeMenu {
         for (n, item) in &self.sizes {
             item.set_checked(*n == state.editor_size);
         }
+        self.show_setlist.set_checked(state.show_setlist);
         self.shown = Some(state.clone());
     }
 }

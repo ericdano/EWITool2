@@ -83,6 +83,13 @@ fn walk_through_every_screen() {
     let mut h = harness(lib.path());
     h.run();
 
+    // The app opens on the EWI's patches: nothing fetched yet.
+    h.get_by_label("No patches from the EWI yet");
+    assert!(disabled(&h, "Fetch All Patches"));
+    shot(&mut h, "0-on-the-ewi-empty");
+    h.get_by_label("Patch Library").click();
+    h.run();
+
     // Scratchpad loads from the library folder.
     h.get_by_label("Clarinet");
     h.get_by_label("Choir");
@@ -101,7 +108,7 @@ fn walk_through_every_screen() {
     h.get_by_label("OK").click();
     h.run();
 
-    // Current Patch Set shows all 100 slots.
+    // On the EWI shows all 100 slots.
     h.get_by_label("Sax Lead");
     h.get_by_label("Patch 99");
     shot(&mut h, "4-current-set");
@@ -125,16 +132,13 @@ fn walk_through_every_screen() {
         "Secondary Osc Filter",
         "Primary Noise Filter",
         "Secondary Noise Filter",
-        "Formant Filter",
-        "Key Trigger",
+        "Voice",
         "Noise",
         "Chorus",
         "Delay",
         "Reverb",
-        "Bite",
-        "Pitch Bend",
         "Anti-Alias",
-        "Levels",
+        "Bite & Levels",
     ] {
         h.get_by_label(title);
     }
@@ -258,8 +262,9 @@ fn editor_reflows_with_the_window() {
         "height changed the size: {normal} -> {short}"
     );
 
-    // Wide: the two oscillators sit side by side at the same size.
-    h.set_size(egui::vec2(2400.0, 1100.0));
+    // Wide: the two oscillators sit side by side at the same size
+    // (2400 pt for the editor, plus the folded setlist strip).
+    h.set_size(egui::vec2(2440.0, 1100.0));
     h.run();
     let (o1, o2) = (rect(&h, "Oscillator 1"), rect(&h, "Oscillator 2"));
     assert!(
@@ -274,7 +279,12 @@ fn editor_reflows_with_the_window() {
     h.run();
     let (o1, o2) = (rect(&h, "Oscillator 1"), rect(&h, "Oscillator 2"));
     assert!(o2.top() > o1.bottom(), "should stack: {o1:?} {o2:?}");
-    for title in ["Oscillator 1", "Secondary Osc Filter", "Chorus", "Levels"] {
+    for title in [
+        "Oscillator 1",
+        "Secondary Osc Filter",
+        "Chorus",
+        "Bite & Levels",
+    ] {
         assert!(
             rect(&h, title).right() <= 900.0,
             "{title} is off the right edge"
@@ -287,6 +297,8 @@ fn editor_reflows_with_the_window() {
 fn edit_a_scratchpad_patch_and_save_it_when_leaving() {
     let lib = sample_library();
     let mut h = harness(lib.path());
+    h.run();
+    h.get_by_label("Patch Library").click();
     h.run();
 
     // Open a Patch Library patch; no patch set needs to be loaded.
@@ -353,7 +365,7 @@ fn leaving_edited_ewi_patch_offers_a_copy() {
     h.run();
     h.get_by_label("Random Patch").click();
     h.run();
-    h.get_by_label("Current Patch Set").click();
+    h.get_by_label("On the EWI").click();
     h.run();
     h.get_by_label("Cancel").click();
     h.run();
@@ -722,4 +734,73 @@ fn update_notice_opens_whats_new_and_can_be_skipped() {
     h.get_by_label("Skip This Version").click();
     h.run();
     assert!(h.query_by_label("Update available: 9.0.0…").is_none());
+}
+
+#[test]
+fn setlist_adds_patches_and_steps_through_them() {
+    let lib = sample_library();
+    let mut h = harness(lib.path());
+    h.run();
+    // Folded away at first: « opens it.
+    h.get_by_label("«").click();
+    h.run();
+    h.get_by_label_contains("No setlists yet");
+    assert!(disabled(&h, "+  Add Selected Patch"));
+    h.get_by_label("Patch Library").click();
+    h.run();
+
+    // Select Patch Library patches and add them: the first add makes a setlist.
+    for name in ["Clarinet", "Choir"] {
+        h.get_by_label(name).click();
+        h.run();
+        h.get_by_label(&format!("+  Add {name}")).click();
+        h.run();
+    }
+    let dir = lib.path().join("Setlists");
+    let saved = patch_set::load_syx(&dir.join("Setlist.syx")).unwrap();
+    let names: Vec<_> = saved.iter().map(|p| p.name()).collect();
+    assert_eq!(names, ["Clarinet", "Choir"]);
+
+    // Each name now shows twice: in the Patch Library and in the setlist.
+    assert_eq!(h.query_all_by_label("Choir").count(), 2);
+    h.get_by_label("Next ›").click();
+    h.run();
+    h.get_by_label_contains("Clarinet: connect the EWI to play it");
+    h.key_press(egui::Key::PageDown);
+    h.run();
+    h.get_by_label_contains("Choir: connect the EWI to play it");
+    assert!(disabled(&h, "Next ›"), "at the end");
+    shot(&mut h, "setlist");
+
+    // Bigger rows from the … menu.
+    let row_h = |h: &Harness<'_, App>| {
+        h.query_all_by_label("Choir")
+            .map(|n| n.rect().height())
+            .fold(0.0, f32::max)
+    };
+    let small = row_h(&h);
+    h.get_by_label("…").click();
+    h.run();
+    h.get_by_label("Row Size").hover();
+    h.run();
+    h.get_by_label("Extra Large").click();
+    h.run();
+    let big = row_h(&h);
+    assert!(big > small * 1.5, "rows should grow: {small} -> {big}");
+    shot(&mut h, "setlist-xl");
+
+    // » folds it away; the View menu brings it back.
+    h.get_by_label("»").click();
+    h.run();
+    assert!(h.query_by_label("Next ›").is_none());
+    h.get_by_label("View").click();
+    h.run();
+    h.get_by_label("Show Setlist").click();
+    h.run();
+    h.get_by_label("Next ›");
+}
+
+fn disabled(h: &Harness<'_, App>, label: &str) -> bool {
+    use egui_kittest::kittest::NodeT;
+    h.get_by_label(label).accesskit_node().is_disabled()
 }

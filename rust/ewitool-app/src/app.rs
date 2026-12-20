@@ -17,7 +17,7 @@ use eframe::egui::{
 use ewitool_core::fetch::{self, Fetcher};
 use ewitool_core::outgoing::SendQueue;
 use ewitool_core::sysex::{self, DeviceId};
-use ewitool_core::{edit, patch_set, Bank, Mode, Patch, ScratchPad, NUM_PATCHES};
+use ewitool_core::{edit, patch_set, Bank, Mode, Patch, ScratchPad, Setlists, NUM_PATCHES};
 
 use crate::audio::{self, Audition};
 use crate::editor::{self, LiveControl};
@@ -25,6 +25,7 @@ use crate::midi::{self, Midi};
 use crate::prefs::Prefs;
 use crate::theme;
 
+mod setlist;
 mod updates;
 
 pub const APP_NAME: &str = "EWITool2";
@@ -40,9 +41,16 @@ const PREVIEW_HELP: &str = "Hear this patch on the computer, using EWITool2's mo
 /// How long a dragged patch must be held over another before dropping it
 /// offers to copy instead of swapping.
 const HOLD_TO_COPY: f64 = 0.9;
-const NEED_EWI: &str = "Choose your EWI's ports in MIDI ▸ Ports… first";
+const NEED_EWI: &str = "Choose your EWI's ports in MIDI > Ports… first";
 /// How long to wait for the EWI to answer an identity request (as Java).
 const ID_TIMEOUT: Duration = Duration::from_secs(3);
+/// While idle, ask the EWI to identify itself this often, to notice it
+/// being switched off (sending to a silent device doesn't fail).
+const PING_EVERY: Duration = Duration::from_secs(3);
+/// No answer within this long counts as a missed ping...
+const PING_TIMEOUT: Duration = Duration::from_millis(1500);
+/// ...and this many missed in a row means the EWI is gone.
+const PING_MISSES: u32 = 2;
 
 /// What we know about the device on the chosen MIDI ports.
 #[derive(Clone, PartialEq, Eq)]
@@ -62,11 +70,12 @@ const PREFERENCES: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, 
 /// The main tabs. Code names predate the UI names: the scratchpad is shown
 /// as "Patch Library" and the library of patch sets as "Patch Sets".
 enum Tab {
+    /// "On the EWI": the EWI's 100 slots (fetched, or loaded from a set).
+    CurrentSet,
     /// "Patch Library": single patches, saved in `SCRATCHPAD.BIN`.
     Scratchpad,
     /// "Patch Sets": the `.syx` patch sets in the library folder.
     Library,
-    CurrentSet,
     Editor,
 }
 
@@ -81,7 +90,7 @@ struct Library {
 /// Where the patch being edited came from, and where Store puts it back.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Source {
-    /// A slot of the Current Patch Set (the EWI).
+    /// A slot on the EWI (the On the EWI tab).
     Slot(usize),
     /// An entry in the Patch Library.
     Scratch(usize),
@@ -157,6 +166,7 @@ pub enum Command {
     Preferences,
     Quit,
     Ports,
+    BluetoothMidi,
     CheckEwi,
     FetchAll,
     Edit(EditOp),
@@ -165,6 +175,7 @@ pub enum Command {
     OnlineHelp,
     About,
     CheckUpdates,
+    ToggleSetlist,
 }
 
 /// What the menus should show as enabled, checked or labelled right now.
@@ -176,6 +187,7 @@ pub struct MenuState {
     pub store_label: &'static str,
     pub theme: egui::ThemePreference,
     pub editor_size: u32,
+    pub show_setlist: bool,
 }
 
 pub const THEMES: [(egui::ThemePreference, &str); 3] = [
@@ -232,10 +244,11 @@ enum Dialog {
 #[derive(Clone, Copy)]
 enum Confirm {
     ClearScratchpad,
-    /// Empty a Current Patch Set slot.
+    /// Empty a slot on the EWI.
     DeleteSlot(usize),
     LoadSet,
     DeleteSet,
+    DeleteSetlist(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -243,6 +256,10 @@ enum Input {
     RenameScratch(usize),
     ExportScratch(usize),
     SaveBank,
+    NewSetlist,
+    RenameSetlist(usize),
+    /// Song name of (setlist, entry).
+    SongName(usize, usize),
 }
 
 /// What a dialog asked for when it closed.
@@ -275,6 +292,7 @@ enum Action {
         midi_out: Option<String>,
     },
     RefreshPorts,
+    Bluetooth,
 }
 
 pub struct App {
@@ -283,7 +301,7 @@ pub struct App {
     scratch: ScratchPad,
     scratch_sel: Option<usize>,
     library: Library,
-    /// The Current Patch Set (the EWI's 100 slots), once loaded.
+    /// The EWI's 100 slots (the On the EWI tab), once fetched or loaded.
     bank: Option<Bank>,
     editor: Option<Editor>,
     dialog: Option<Dialog>,
@@ -297,6 +315,15 @@ pub struct App {
     ewi: EwiStatus,
     /// (Re)open the MIDI ports chosen in the preferences on the next frame.
     reconnect: bool,
+    /// Watches for the chosen ports going away and coming back.
+    port_watch: Option<midi::PortWatch>,
+    /// The chosen ports existed at the last check.
+    ports_present: bool,
+    /// Keep-alive identity request: when the unanswered one was sent,
+    /// when the next is due, and how many in a row went unanswered.
+    ping_sent: Option<Instant>,
+    next_ping: Instant,
+    pings_missed: u32,
     /// A "Fetch All Patches" in progress.
     fetch: Option<Fetcher>,
     /// Messages waiting to go to the EWI.
@@ -310,7 +337,7 @@ pub struct App {
     native_menu: Option<crate::native_menu::NativeMenu>,
     /// The Preferences window is showing.
     prefs_open: bool,
-    /// The highlighted slot in the Current Patch Set.
+    /// The highlighted slot in the On the EWI tab.
     bank_sel: Option<usize>,
     /// While dragging a patch: the slot it is over and since when (egui
     /// input time, seconds); holding it there long enough offers to copy
@@ -329,6 +356,10 @@ pub struct App {
     update_open: bool,
     /// An update is installed and the window has been asked to close.
     quitting: bool,
+    /// Setlists from the library folder (`setlist.rs`).
+    setlists: Setlists,
+    /// The setlist entry played last.
+    setlist_active: Option<usize>,
 }
 
 impl Default for App {
@@ -377,7 +408,7 @@ impl App {
         let mut app = Self {
             scratch: ScratchPad::in_memory(),
             prefs,
-            tab: Tab::Scratchpad,
+            tab: Tab::CurrentSet,
             scratch_sel: None,
             library: Library::default(),
             bank: None,
@@ -390,6 +421,11 @@ impl App {
             midi: Midi::default(),
             ewi: EwiStatus::NotConnected,
             reconnect: false,
+            port_watch: None,
+            ports_present: true,
+            ping_sent: None,
+            next_ping: Instant::now(),
+            pings_missed: 0,
             fetch: None,
             send: SendQueue::default(),
             bulk_total: None,
@@ -403,12 +439,15 @@ impl App {
             updater: crate::update::Updater::new(),
             update_open: false,
             quitting: false,
+            setlists: Setlists::in_memory(),
+            setlist_active: None,
             #[cfg(target_os = "macos")]
             native_menu: None,
         };
         // Reopen the ports used last time, like the Java version.
         app.reconnect = app.prefs.midi_in().is_some() || app.prefs.midi_out().is_some();
         app.load_scratchpad();
+        app.load_setlists();
         app.refresh_library();
         app
     }
@@ -501,7 +540,7 @@ impl App {
         }
     }
 
-    /// Ask whether to load the selected set as the Current Patch Set
+    /// Ask whether to load the selected set onto the EWI
     /// (`intro` is shown first, e.g. after an import).
     fn confirm_load_set(&mut self, intro: &str) {
         let set_name = self.selected_set_name().unwrap_or_default();
@@ -512,7 +551,7 @@ impl App {
             )
         } else {
             format!(
-                "Load \"{set_name}\" as the Current Patch Set? (Not connected to an \
+                "Load \"{set_name}\" into the On the EWI tab? (Not connected to an \
                  EWI4000s, so nothing is sent to the EWI.)"
             )
         };
@@ -560,6 +599,7 @@ impl App {
             self.message("Preferences", format!("Could not save preferences: {e}"));
         }
         self.load_scratchpad();
+        self.load_setlists();
         self.refresh_library();
     }
 
@@ -795,6 +835,39 @@ impl App {
         }
     }
 
+    /// List the ports again in the open Ports dialog, keeping what's chosen
+    /// there. If exactly one new In and one new Out port appeared (a
+    /// Bluetooth adapter just connected), choose those.
+    fn refresh_ports_dialog(&mut self) {
+        let Some(Dialog::Ports {
+            ins,
+            outs,
+            sel_in,
+            sel_out,
+        }) = &self.dialog
+        else {
+            return self.open_ports_dialog();
+        };
+        let name = |list: &[String], sel: &Option<usize>| sel.and_then(|i| list.get(i).cloned());
+        let (old_ins, old_outs) = (ins.clone(), outs.clone());
+        let (keep_in, keep_out) = (name(ins, sel_in), name(outs, sel_out));
+        let (new_ins, new_outs) = match midi::list_ports() {
+            Ok(lists) => lists,
+            Err(e) => return self.message("MIDI", format!("Could not list MIDI ports: {e}")),
+        };
+        let (pick_in, pick_out) =
+            midi::pick_ports(&old_ins, &old_outs, &new_ins, &new_outs, keep_in, keep_out);
+        let find = |list: &[String], n: &Option<String>| {
+            n.as_ref().and_then(|n| list.iter().position(|p| p == n))
+        };
+        self.dialog = Some(Dialog::Ports {
+            sel_in: find(&new_ins, &pick_in),
+            sel_out: find(&new_outs, &pick_out),
+            ins: new_ins,
+            outs: new_outs,
+        });
+    }
+
     /// Open the ports named in the preferences, then look for the EWI.
     fn connect_midi(&mut self, ctx: &egui::Context) {
         self.midi = Midi::default(); // close the old ports first
@@ -806,6 +879,81 @@ impl App {
         }
         if self.midi.is_connected() {
             self.start_id_check();
+        }
+    }
+
+    /// Every couple of seconds, check the chosen ports still exist: drop
+    /// the connection when they vanish (EWI switched off with a Bluetooth
+    /// adapter, cable pulled) and reconnect when they come back.
+    fn watch_ports(&mut self, ctx: &egui::Context) {
+        // No ports chosen (and so never in tests): nothing to watch.
+        let (Some(in_label), Some(out_label)) = (self.prefs.midi_in(), self.prefs.midi_out())
+        else {
+            return;
+        };
+        let (in_label, out_label) = (in_label.to_string(), out_label.to_string());
+        if self.port_watch.is_none() {
+            self.port_watch = midi::PortWatch::new();
+        }
+        let Some(watch) = &mut self.port_watch else {
+            return;
+        };
+        ctx.request_repaint_after(midi::WATCH_INTERVAL);
+        let Some(present) = watch.check(&in_label, &out_label) else {
+            return;
+        };
+        let was_present = std::mem::replace(&mut self.ports_present, present);
+        if !present && self.midi.is_connected() {
+            let busy = self.fetch.is_some() || self.bulk_total.is_some();
+            self.midi = Midi::default();
+            self.ewi = EwiStatus::NotConnected;
+            self.fetch = None;
+            self.send.clear();
+            self.bulk_total = None;
+            let text = "Lost the connection to the EWI: its MIDI ports went away. \
+                        EWITool2 reconnects when they come back.";
+            if busy {
+                self.message("MIDI", text);
+            }
+            self.set_status(text);
+        } else if present && !was_present && !self.midi.is_connected() {
+            self.set_status("The EWI's MIDI ports are back; reconnecting");
+            self.connect_midi(ctx);
+        }
+    }
+
+    /// While nothing else is being sent, ask the EWI to identify itself
+    /// every few seconds. An EWI that stops answering (switched off, cable
+    /// out of the adapter) is marked not detected, so nothing is sent to it,
+    /// and is found again as soon as it answers (`poll_midi`).
+    fn keep_alive(&mut self, ctx: &egui::Context) {
+        let answering = matches!(self.ewi, EwiStatus::Ewi4000s | EwiStatus::NoReply);
+        if !self.midi.is_connected() || !answering || self.fetch.is_some() || !self.send.is_empty()
+        {
+            self.ping_sent = None;
+            return;
+        }
+        let now = Instant::now();
+        ctx.request_repaint_after(Duration::from_millis(250));
+        if let Some(sent) = self.ping_sent {
+            if now.duration_since(sent) < PING_TIMEOUT {
+                return;
+            }
+            self.ping_sent = None;
+            self.pings_missed += 1;
+            if self.pings_missed >= PING_MISSES && self.ewi == EwiStatus::Ewi4000s {
+                self.ewi = EwiStatus::NoReply;
+                self.set_status(
+                    "The EWI stopped answering: is it switched on? EWITool2 keeps \
+                     checking and carries on when it answers again.",
+                );
+            }
+        }
+        if now >= self.next_ping {
+            self.next_ping = now + PING_EVERY;
+            if self.midi.send(&sysex::DEVICE_ID_REQUEST).is_ok() {
+                self.ping_sent = Some(now);
+            }
         }
     }
 
@@ -828,12 +976,15 @@ impl App {
                 }
             }
             if let Some(id) = sysex::parse_device_id(&msg) {
+                self.ping_sent = None;
+                self.pings_missed = 0;
+                let was = std::mem::replace(&mut self.ewi, EwiStatus::NotConnected);
                 self.ewi = match id {
                     DeviceId::Ewi4000s => EwiStatus::Ewi4000s,
                     DeviceId::OtherAkai(f) => EwiStatus::Other(format!("Akai device {f:#04x}")),
                     DeviceId::NotAkai(m) => EwiStatus::Other(format!("manufacturer {m:#04x}")),
                 };
-                if self.ewi == EwiStatus::Ewi4000s {
+                if self.ewi == EwiStatus::Ewi4000s && was != EwiStatus::Ewi4000s {
                     self.set_status("EWI4000s found");
                 }
             }
@@ -896,7 +1047,7 @@ impl App {
         });
         if cancel {
             self.fetch = None;
-            self.set_status("Fetch cancelled; the Current Patch Set is unchanged");
+            self.set_status("Fetch cancelled; nothing was changed");
         }
     }
 
@@ -929,7 +1080,7 @@ impl App {
                     self.ewi = EwiStatus::NotConnected;
                     self.message(
                         "MIDI",
-                        format!("Lost the connection to the EWI: {e}\n\nCheck the cable, then use MIDI ▸ Ports…"),
+                        format!("Lost the connection to the EWI: {e}\n\nCheck the cable, then use MIDI > Ports…"),
                     );
                     return;
                 }
@@ -989,6 +1140,7 @@ impl App {
             store_label: self.store_label(),
             theme: self.prefs.theme(),
             editor_size: self.prefs.editor_size(),
+            show_setlist: self.prefs.show_setlist(),
         }
     }
 
@@ -997,6 +1149,12 @@ impl App {
             Command::Preferences => self.prefs_open = true,
             Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Command::Ports => self.open_ports_dialog(),
+            Command::BluetoothMidi => {
+                crate::bluetooth::show_pairing();
+                if !matches!(self.dialog, Some(Dialog::Ports { .. })) {
+                    self.open_ports_dialog();
+                }
+            }
             Command::CheckEwi => {
                 if self.midi.is_connected() {
                     self.start_id_check();
@@ -1021,6 +1179,7 @@ impl App {
             Command::OnlineHelp => ctx.open_url(egui::OpenUrl::new_tab(ONLINE_HELP)),
             Command::About => self.dialog = Some(Dialog::About),
             Command::CheckUpdates => self.check_updates(ctx, true),
+            Command::ToggleSetlist => self.toggle_setlist(),
         }
     }
 
@@ -1047,6 +1206,9 @@ impl App {
             ui.menu_button("MIDI", |ui| {
                 if ui.button("Ports…").clicked() {
                     cmd = Some(Command::Ports);
+                }
+                if crate::bluetooth::AVAILABLE && ui.button("Bluetooth MIDI…").clicked() {
+                    cmd = Some(Command::BluetoothMidi);
                 }
                 if ui
                     .add_enabled(state.check_ewi, Button::new("Check for EWI"))
@@ -1097,6 +1259,13 @@ impl App {
                 });
             });
             ui.menu_button("View", |ui| {
+                if ui
+                    .checkbox(&mut state.show_setlist.clone(), "Show Setlist")
+                    .clicked()
+                {
+                    cmd = Some(Command::ToggleSetlist);
+                }
+                ui.separator();
                 ui.label(RichText::new("Theme").weak());
                 for (t, label) in THEMES {
                     if ui.radio(state.theme == t, label).clicked() {
@@ -1293,8 +1462,7 @@ impl App {
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
-        let loaded = self.bank.is_some();
-        let editing = loaded || self.editor.is_some();
+        let editing = self.bank.is_some() || self.editor.is_some();
         let mut picked = None;
         let p = theme::palette(ui);
         egui::Frame::new()
@@ -1306,15 +1474,15 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.spacing_mut().button_padding = egui::vec2(14.0, 6.0);
                     for (tab, label, enabled) in [
+                        (Tab::CurrentSet, "On the EWI", true),
                         (Tab::Scratchpad, "Patch Library", true),
                         (Tab::Library, "Patch Sets", true),
-                        (Tab::CurrentSet, "Current Patch Set", loaded),
                         (Tab::Editor, "Patch Editor", editing),
                     ] {
                         let r = ui.add_enabled(enabled, Button::selectable(self.tab == tab, label));
                         let r = r.on_disabled_hover_text(
-                            "Load a patch set first (Patch Sets tab), or open a \
-                     Patch Library patch",
+                            "Fetch the EWI's patches or load a patch set first, or \
+                             open a Patch Library patch",
                         );
                         if r.clicked() && self.tab != tab {
                             picked = Some(tab);
@@ -1503,7 +1671,7 @@ impl App {
                         "Send all the patches in this set to the EWI"
                     } else {
                         "Not connected to an EWI4000s, so this only loads the set \
-                         into the Current Patch Set tab"
+                         into the On the EWI tab"
                     })
                     .clicked();
                 delete = ui
@@ -1571,8 +1739,52 @@ impl App {
         }
     }
 
+    /// The On the EWI tab before anything is fetched or loaded.
+    fn current_set_empty(&mut self, ui: &mut Ui) {
+        let can_fetch = self.ewi_ready() && self.send.is_empty() && self.fetch.is_none();
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.label(theme::title("No patches from the EWI yet", 20.0));
+            ui.add_space(6.0);
+            let text = if self.ewi_ready() {
+                "Fetch the 100 patches stored in your EWI to see and arrange them here."
+            } else if self.midi.is_connected() {
+                "Waiting for the EWI to answer. Check it's switched on; EWITool2 finds it \
+                 as soon as it does."
+            } else {
+                "Connect your EWI (MIDI > Ports…, or MIDI > Bluetooth MIDI…), then fetch \
+                 its patches. Or load a patch set to work on it without the EWI."
+            };
+            ui.label(RichText::new(text).weak());
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                // Centre the two buttons.
+                let w = 340.0_f32.min(ui.available_width());
+                ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                let fetch = Button::new("Fetch All Patches").min_size(egui::vec2(160.0, 32.0));
+                if ui.add_enabled(can_fetch, fetch).clicked() {
+                    self.fetch = Some(Fetcher::new());
+                }
+                if !self.midi.is_connected() {
+                    let ports = Button::new("MIDI Ports…").min_size(egui::vec2(160.0, 32.0));
+                    if ui.add(ports).clicked() {
+                        self.open_ports_dialog();
+                    }
+                } else {
+                    let sets = Button::new("Patch Sets…").min_size(egui::vec2(160.0, 32.0));
+                    if ui.add(sets).clicked() {
+                        self.navigate(After::Tab(Tab::Library));
+                    }
+                }
+            });
+        });
+    }
+
     fn current_set_tab(&mut self, ui: &mut Ui) {
-        let Some(bank) = &self.bank else { return };
+        let Some(bank) = &self.bank else {
+            self.current_set_empty(ui);
+            return;
+        };
         let note = if self.ewi_ready() {
             "Click a patch to select it, double-click for actions. Drag a patch onto \
              another to swap them, or hold it there to copy it instead. Changes are \
@@ -1870,7 +2082,7 @@ impl App {
                         .response
                         .labelled_by(name);
                 }
-                // No Current Patch Set yet: just show what's being edited.
+                // Nothing from the EWI yet: just show what's being edited.
                 None => {
                     ui.add_enabled_ui(false, |ui| combo.show_ui(ui, |_| {}))
                         .inner
@@ -2001,18 +2213,26 @@ impl App {
                         if let Some((i, _)) = select_list(&mut cols[0], "ins", ins, *sel_in, 160.0)
                         {
                             *sel_in = Some(i);
+                            // A Bluetooth adapter is In and Out at once.
+                            if let Some(o) = midi::bluetooth_partner(&ins[i], outs) {
+                                *sel_out = Some(o);
+                            }
                         }
                         cols[1].strong("MIDI Out Ports");
                         if let Some((i, _)) =
                             select_list(&mut cols[1], "outs", outs, *sel_out, 160.0)
                         {
                             *sel_out = Some(i);
+                            if let Some(o) = midi::bluetooth_partner(&outs[i], ins) {
+                                *sel_in = Some(o);
+                            }
                         }
                     });
                     if ins.is_empty() && outs.is_empty() {
                         ui.colored_label(
                             ui.visuals().warn_fg_color,
-                            "No MIDI ports found. Check the EWI's USB cable, then Refresh.",
+                            "No MIDI ports found. Check the EWI's MIDI cables or adapter \
+                             (or connect it with Bluetooth MIDI…), then Refresh.",
                         );
                     }
                     ui.add_space(8.0);
@@ -2028,6 +2248,17 @@ impl App {
                         }
                         if ui.button("Refresh").clicked() {
                             action = Some(Action::RefreshPorts);
+                        }
+                        if crate::bluetooth::AVAILABLE
+                            && ui
+                                .button("Bluetooth MIDI…")
+                                .on_hover_text(
+                                    "Connect a Bluetooth MIDI adapter (e.g. Xvive MD1); \
+                                     close that window and its ports appear here",
+                                )
+                                .clicked()
+                        {
+                            action = Some(Action::Bluetooth);
                         }
                     });
                 }
@@ -2239,6 +2470,10 @@ impl App {
             }
         }
         if let Some(action) = action {
+            // These work on the Ports dialog itself, which stays open.
+            if matches!(action, Action::RefreshPorts | Action::Bluetooth) {
+                self.dialog = Some(dialog);
+            }
             self.run(action);
         } else if !close && !modal.should_close() {
             self.dialog = Some(dialog);
@@ -2279,6 +2514,11 @@ impl App {
                 });
             }
             Action::Confirmed(Confirm::DeleteSlot(slot)) => self.delete_slot(slot),
+            Action::Confirmed(Confirm::DeleteSetlist(list)) => self.delete_setlist(list),
+            Action::Entered(
+                input @ (Input::NewSetlist | Input::RenameSetlist(_) | Input::SongName(..)),
+                text,
+            ) => self.setlist_entered(input, text),
             Action::Confirmed(Confirm::ClearScratchpad) => {
                 self.scratch_sel = None;
                 self.scratch_entry_removed(None);
@@ -2433,7 +2673,8 @@ impl App {
                 }
                 self.reconnect = true;
             }
-            Action::RefreshPorts => self.open_ports_dialog(),
+            Action::RefreshPorts => self.refresh_ports_dialog(),
+            Action::Bluetooth => crate::bluetooth::show_pairing(),
         }
     }
 
@@ -2551,8 +2792,13 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
+        self.setlist_keys(&ctx);
         if !self.theme_applied {
             self.theme_applied = true;
+            // Dev aid: open the Bluetooth MIDI window at start.
+            if std::env::var("EWITOOL_DIALOG").as_deref() == Ok("bluetooth") {
+                self.run_command(&ctx, Command::BluetoothMidi);
+            }
             theme::install(&ctx, self.prefs.look());
             ctx.set_theme(self.prefs.theme());
         }
@@ -2560,6 +2806,8 @@ impl eframe::App for App {
             self.connect_midi(&ctx);
         }
         self.poll_midi(&ctx);
+        self.watch_ports(&ctx);
+        self.keep_alive(&ctx);
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
             for cmd in menu.take_commands() {
@@ -2584,6 +2832,33 @@ impl eframe::App for App {
         egui::Panel::bottom("status")
             .frame(bar)
             .show(ui, |ui| self.status_bar(ui));
+        if self.prefs.show_setlist() {
+            // Wider for bigger entries (its own id per size, so a size
+            // change brings its default width; still resizable).
+            let k = self.prefs.setlist_scale();
+            let width = (280.0 * (1.0 + (k - 1.0) * 0.8)).min(ctx.content_rect().width() * 0.45);
+            egui::Panel::right(egui::Id::unique(("setlist", (k * 100.0) as u32)))
+                .frame(bar.inner_margin(egui::Margin::same(10)))
+                .resizable(true)
+                .default_size(width)
+                .min_size(220.0)
+                .show(ui, |ui| self.setlist_panel(ui));
+        } else {
+            // Folded into a thin strip, as in Aerophone Editor.
+            let mut open = false;
+            egui::Panel::right("setlist_strip")
+                .frame(bar.inner_margin(egui::Margin::symmetric(4, 10)))
+                .resizable(false)
+                .exact_size(36.0)
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        open = ui.button("«").on_hover_text("Show the setlist").clicked();
+                    });
+                });
+            if open {
+                self.toggle_setlist();
+            }
+        }
         let page = egui::Frame::new()
             .fill(p.bg)
             .inner_margin(egui::Margin::same(14));
@@ -2620,6 +2895,13 @@ impl eframe::App for App {
             self.preferences_window(&ctx);
         }
         self.updates_tick(&ctx);
+        if crate::bluetooth::take_closed() && matches!(self.dialog, Some(Dialog::Ports { .. })) {
+            self.refresh_ports_dialog();
+        }
+        if crate::bluetooth::AVAILABLE && matches!(self.dialog, Some(Dialog::Ports { .. })) {
+            // Notice the pairing window closing without input to our window.
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         self.update_dialog(&ctx);
 
         self.flush_to_ewi(&ctx);
