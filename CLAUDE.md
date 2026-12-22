@@ -39,6 +39,7 @@ EWITool2: Rust GUI patch editor/librarian for the Akai EWI4000s, talking to the 
 
 ## Gotchas
 
+- When an EWI4000s first answers and the On the EWI tab is empty (`App::bank` is None), the app fetches all patches by itself (`poll_midi`); a bank loaded or edited offline is kept.
 - Patch numbering: users see 0-99, the device stores user #0 as internal 99 (`patch::user_to_internal`).
 - The app only sends to the EWI after an EWI4000s has answered the identity request on the chosen ports; offline it edits its own copy.
 - Sending to a switched-off EWI or a vanished CoreMIDI port doesn't fail, so loss is detected two ways (`app.rs`): `keep_alive` sends an identity request every 3 s while idle (2 missed → "Not detected"; any reply → back to ready), and `watch_ports` (`midi::PortWatch`) drops the connection when the chosen ports leave the port list and reconnects when they return. Neither runs without chosen ports, so never in tests.

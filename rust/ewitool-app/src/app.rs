@@ -1058,6 +1058,12 @@ impl App {
                         self.bank_replaced();
                         self.set_status("EWI4000s found: demo mode ended");
                     }
+                    // Nothing on the On the EWI tab yet: fetch what the EWI
+                    // holds. (A bank loaded or edited offline is kept.)
+                    if self.bank.is_none() && self.fetch.is_none() && self.send.is_empty() {
+                        self.fetch = Some(Fetcher::new());
+                        self.set_status("EWI4000s found: fetching its patches");
+                    }
                 }
             }
         }
